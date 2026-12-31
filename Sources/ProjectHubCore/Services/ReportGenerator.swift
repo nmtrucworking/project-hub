@@ -2,34 +2,74 @@ import AppKit
 import Foundation
 import PDFKit
 
+public struct ReportAuthor: Sendable, Equatable {
+    public let displayName: String
+    public let roleTitle: String
+    public let organization: String
+    public let email: String
+    public let avatarImageData: Data?
+    public let accentColorHex: String
+
+    public init(
+        displayName: String,
+        roleTitle: String = "",
+        organization: String = "",
+        email: String = "",
+        avatarImageData: Data? = nil,
+        accentColorHex: String = "#2F66D0"
+    ) {
+        self.displayName = displayName
+        self.roleTitle = roleTitle
+        self.organization = organization
+        self.email = email
+        self.avatarImageData = avatarImageData
+        self.accentColorHex = accentColorHex
+    }
+
+    public var summaryLine: String {
+        let parts = [
+            displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+            roleTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            organization.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].filter { !$0.isEmpty }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public struct ReportBundle: Sendable {
     public let title: String
     public let generatedAt: Date
     public let projects: [ProjectMetrics]
     public let tasksByProject: [UUID: [TaskItem]]
+    public let subtasksByTask: [UUID: [TaskSubtask]]
     public let milestonesByProject: [UUID: [Milestone]]
     public let shortcutsByProject: [UUID: [FinderShortcut]]
     public let cloudLinksByProject: [UUID: [CloudLink]]
     public let extraSummaryNote: String
+    public let author: ReportAuthor?
 
     public init(
         title: String,
         generatedAt: Date = Date(),
         projects: [ProjectMetrics],
         tasksByProject: [UUID: [TaskItem]],
+        subtasksByTask: [UUID: [TaskSubtask]] = [:],
         milestonesByProject: [UUID: [Milestone]],
         shortcutsByProject: [UUID: [FinderShortcut]],
         cloudLinksByProject: [UUID: [CloudLink]],
-        extraSummaryNote: String = ""
+        extraSummaryNote: String = "",
+        author: ReportAuthor? = nil
     ) {
         self.title = title
         self.generatedAt = generatedAt
         self.projects = projects
         self.tasksByProject = tasksByProject
+        self.subtasksByTask = subtasksByTask
         self.milestonesByProject = milestonesByProject
         self.shortcutsByProject = shortcutsByProject
         self.cloudLinksByProject = cloudLinksByProject
         self.extraSummaryNote = extraSummaryNote
+        self.author = author
     }
 }
 
@@ -61,6 +101,10 @@ public enum ReportGenerator {
         var lines: [String] = []
         lines.append("# \(bundle.title)")
         lines.append("")
+        if let author = bundle.author, !author.summaryLine.isEmpty {
+            let emailSuffix = author.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : " (\(author.email.trimmingCharacters(in: .whitespacesAndNewlines)))"
+            lines.append("- **Người lập báo cáo:** \(author.summaryLine)\(emailSuffix)")
+        }
         lines.append("- **Ngày xuất báo cáo:** \(formatDateTime(bundle.generatedAt))")
         lines.append("- **Số dự án:** \(bundle.projects.count)")
 
@@ -121,9 +165,23 @@ public enum ReportGenerator {
                 lines.append("| --- | --- | :---: | :---: | :---: |")
                 for task in tasks {
                     let overdueTag = task.isOverdue ? " ⚠️" : ""
-                    lines.append("| \(task.title)\(overdueTag) | \(task.status.displayName) | \(task.priority.displayName) | \(formatDate(task.dueDate)) | \(String(format: "%.1f/%.1f", task.actualHours, task.estimatedHours)) |")
+                    let subs = bundle.subtasksByTask[task.id] ?? []
+                    let subTag = subs.isEmpty ? "" : " (`\(subs.filter(\.isCompleted).count)/\(subs.count)`)"
+                    lines.append("| \(task.title)\(subTag)\(overdueTag) | \(task.status.displayName) | \(task.priority.displayName) | \(formatDate(task.dueDate)) | \(String(format: "%.1f/%.1f", task.actualHours, task.estimatedHours)) |")
                 }
                 lines.append("")
+
+                let tasksWithSubs = tasks.filter { !(bundle.subtasksByTask[$0.id] ?? []).isEmpty }
+                if !tasksWithSubs.isEmpty {
+                    lines.append("#### Checklist chi tiết")
+                    for task in tasksWithSubs {
+                        lines.append("- **\(task.title)**")
+                        for sub in bundle.subtasksByTask[task.id] ?? [] {
+                            lines.append("  - [\(sub.isCompleted ? "x" : " ")] \(sub.title)")
+                        }
+                    }
+                    lines.append("")
+                }
             }
 
             let shortcuts = bundle.shortcutsByProject[m.project.id] ?? []
@@ -142,6 +200,44 @@ public enum ReportGenerator {
 
         lines.append("---")
         lines.append("_Báo cáo được tạo tự động bởi ProjectHub (macOS Native)._")
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Concise Weekly Standup Summary (Copy-ready for Email / Chat)
+
+    public static func generateWeeklySummary(bundle: ReportBundle) -> String {
+        let totalTasks = bundle.projects.reduce(0) { $0 + $1.totalTasks }
+        let totalDone = bundle.projects.reduce(0) { $0 + $1.doneCount }
+        let totalOverdue = bundle.projects.reduce(0) { $0 + $1.overdueCount }
+        let totalAct = bundle.projects.reduce(0.0) { $0 + $1.totalActualHours }
+        let totalEst = bundle.projects.reduce(0.0) { $0 + $1.totalEstimatedHours }
+        let overallPct = totalTasks > 0 ? Int((Double(totalDone) / Double(totalTasks) * 100).rounded()) : 0
+
+        var lines: [String] = []
+        lines.append("CẬP NHẬT TIẾN ĐỘ — \(formatDate(bundle.generatedAt))")
+        if let author = bundle.author, !author.summaryLine.isEmpty {
+            lines.append("Người báo cáo: \(author.summaryLine)")
+        }
+        lines.append("Tổng quan: \(bundle.projects.count) dự án · Tiến độ \(overallPct)% (\(totalDone)/\(totalTasks) việc) · Giờ: \(String(format: "%.1f/%.1fh", totalAct, totalEst)) · Quá hạn: \(totalOverdue)")
+        if !bundle.extraSummaryNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("")
+            lines.append("Điểm nhấn: \(bundle.extraSummaryNote.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        lines.append("")
+
+        for m in bundle.projects {
+            let prefix = m.project.code.isEmpty ? "" : "[\(m.project.code)] "
+            lines.append("• \(prefix)\(m.project.name) — \(m.completionPercentage)% (\(m.project.status.displayName))")
+            let tasks = bundle.tasksByProject[m.project.id] ?? []
+            let inProg = tasks.filter { $0.status == .inProgress || $0.status == .review }
+            let overdue = tasks.filter(\.isOverdue)
+            if !inProg.isEmpty {
+                lines.append("  Đang xử lý: " + inProg.prefix(3).map(\.title).joined(separator: "; "))
+            }
+            if !overdue.isEmpty {
+                lines.append("  Cần chú ý (quá hạn): " + overdue.prefix(3).map(\.title).joined(separator: "; "))
+            }
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -244,7 +340,8 @@ public enum ReportGenerator {
                 .font: NSFont.systemFont(ofSize: 8.5),
                 .foregroundColor: NSColor.secondaryLabelColor
             ]
-            let left = "ProjectHub • Xuất lúc \(formatDateTime(bundle.generatedAt))"
+            let authorTag = bundle.author.flatMap { $0.summaryLine.isEmpty ? nil : " · \($0.summaryLine)" } ?? ""
+            let left = "ProjectHub\(authorTag) • Xuất lúc \(formatDateTime(bundle.generatedAt))"
             let right = "Trang \(pageNumber)"
             (left as NSString).draw(at: CGPoint(x: margin, y: pageHeight - 28), withAttributes: footerAttrs)
             let rightSize = (right as NSString).size(withAttributes: footerAttrs)
@@ -273,18 +370,39 @@ public enum ReportGenerator {
 
         // Editorial Header (clean slate typography + understated left accent bar)
         let accentBar = CGRect(x: margin, y: cursorY + 2, width: 4, height: 48)
-        NSColor(calibratedRed: 0.18, green: 0.40, blue: 0.82, alpha: 1.0).setFill()
+        nsColor(fromHex: bundle.author?.accentColorHex ?? "#2F66D0").setFill()
         NSBezierPath(roundedRect: accentBar, xRadius: 2, yRadius: 2).fill()
 
-        drawText(bundle.title, x: margin + 14, y: cursorY, width: contentWidth - 14, font: .boldSystemFont(ofSize: 20), color: .black)
+        let hasAuthorAvatar = bundle.author?.avatarImageData.flatMap { NSImage(data: $0) } != nil
+        let headerTextWidth = contentWidth - 14 - (hasAuthorAvatar ? 48 : 0)
+
+        drawText(bundle.title, x: margin + 14, y: cursorY, width: headerTextWidth, font: .boldSystemFont(ofSize: 20), color: .black)
+
+        var subtitleParts = ["Báo cáo Tiến độ", "Xuất lúc \(formatDateTime(bundle.generatedAt))"]
+        if let author = bundle.author, !author.summaryLine.isEmpty {
+            subtitleParts.insert("Người lập: \(author.summaryLine)", at: 0)
+        }
         drawText(
-            "Báo cáo Tiến độ  ·  Xuất lúc \(formatDateTime(bundle.generatedAt))",
+            subtitleParts.joined(separator: "  ·  "),
             x: margin + 14,
             y: cursorY + 28,
-            width: contentWidth - 14,
-            font: .systemFont(ofSize: 10),
+            width: headerTextWidth,
+            font: .systemFont(ofSize: 9.8),
             color: .darkGray
         )
+
+        if let avatarData = bundle.author?.avatarImageData, let avatarImg = NSImage(data: avatarData) {
+            let avSize: CGFloat = 38
+            let avRect = CGRect(x: pageWidth - margin - avSize, y: cursorY + 6, width: avSize, height: avSize)
+            cgContext.saveGState()
+            NSBezierPath(ovalIn: avRect).addClip()
+            avatarImg.draw(in: avRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            cgContext.restoreGState()
+            NSColor(calibratedWhite: 0.82, alpha: 1).setStroke()
+            let border = NSBezierPath(ovalIn: avRect)
+            border.lineWidth = 0.75
+            border.stroke()
+        }
         cursorY += 60
 
         // Hairline divider
@@ -381,19 +499,23 @@ public enum ReportGenerator {
                 NSColor(calibratedWhite: 0.93, alpha: 1).setFill()
                 NSBezierPath(rect: headerBg).fill()
 
-                drawText("Công việc", x: margin + 6, y: cursorY + 3, width: 255, font: .boldSystemFont(ofSize: 8.8), color: .black)
-                drawText("Trạng thái", x: margin + 266, y: cursorY + 3, width: 85, font: .boldSystemFont(ofSize: 8.8), color: .black)
-                drawText("Ưu tiên", x: margin + 356, y: cursorY + 3, width: 62, font: .boldSystemFont(ofSize: 8.8), color: .black)
-                drawText("Hạn chót", x: margin + 422, y: cursorY + 3, width: 80, font: .boldSystemFont(ofSize: 8.8), color: .black)
+                drawText("Công việc", x: margin + 6, y: cursorY + 3, width: 222, font: .boldSystemFont(ofSize: 8.6), color: .black)
+                drawText("Trạng thái", x: margin + 232, y: cursorY + 3, width: 72, font: .boldSystemFont(ofSize: 8.6), color: .black)
+                drawText("Ưu tiên", x: margin + 308, y: cursorY + 3, width: 52, font: .boldSystemFont(ofSize: 8.6), color: .black)
+                drawText("Hạn chót", x: margin + 364, y: cursorY + 3, width: 66, font: .boldSystemFont(ofSize: 8.6), color: .black)
+                drawText("Giờ (TT/DK)", x: margin + 434, y: cursorY + 3, width: 72, font: .boldSystemFont(ofSize: 8.6), color: .black)
                 cursorY += 21
 
                 for task in tasks {
                     ensureSpace(20)
-                    let title = task.title + (task.isOverdue ? " [QUÁ HẠN]" : "")
-                    let rowH = drawText(title, x: margin + 6, y: cursorY, width: 255, font: .systemFont(ofSize: 9), color: task.isOverdue ? .systemRed : .black)
-                    drawText(task.status.displayName, x: margin + 266, y: cursorY, width: 85, font: .systemFont(ofSize: 9), color: .darkGray)
-                    drawText(task.priority.displayName, x: margin + 356, y: cursorY, width: 62, font: .systemFont(ofSize: 9), color: .darkGray)
-                    drawText(formatDate(task.dueDate), x: margin + 422, y: cursorY, width: 80, font: .systemFont(ofSize: 9), color: .darkGray)
+                    let subs = bundle.subtasksByTask[task.id] ?? []
+                    let subSuffix = subs.isEmpty ? "" : " [\(subs.filter(\.isCompleted).count)/\(subs.count)]"
+                    let title = task.title + subSuffix + (task.isOverdue ? " [QUÁ HẠN]" : "")
+                    let rowH = drawText(title, x: margin + 6, y: cursorY, width: 222, font: .systemFont(ofSize: 8.9), color: task.isOverdue ? .systemRed : .black)
+                    drawText(task.status.displayName, x: margin + 232, y: cursorY, width: 72, font: .systemFont(ofSize: 8.8), color: .darkGray)
+                    drawText(task.priority.displayName, x: margin + 308, y: cursorY, width: 52, font: .systemFont(ofSize: 8.8), color: .darkGray)
+                    drawText(formatDate(task.dueDate), x: margin + 364, y: cursorY, width: 66, font: .systemFont(ofSize: 8.8), color: .darkGray)
+                    drawText(String(format: "%.1f/%.1fh", task.actualHours, task.estimatedHours), x: margin + 434, y: cursorY, width: 72, font: .systemFont(ofSize: 8.6), color: .darkGray)
                     cursorY += max(rowH, 14) + 3
 
                     // Subtle row divider
@@ -413,5 +535,18 @@ public enum ReportGenerator {
         NSGraphicsContext.restoreGraphicsState()
 
         return pdfData as Data
+    }
+
+    private static func nsColor(fromHex hex: String) -> NSColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&int)
+        guard cleaned.count == 6 else {
+            return NSColor(calibratedRed: 0.18, green: 0.40, blue: 0.82, alpha: 1.0)
+        }
+        let r = CGFloat((int >> 16) & 0xFF) / 255.0
+        let g = CGFloat((int >> 8) & 0xFF) / 255.0
+        let b = CGFloat(int & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
     }
 }

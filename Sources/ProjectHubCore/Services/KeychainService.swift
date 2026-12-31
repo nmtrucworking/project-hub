@@ -47,8 +47,12 @@ public enum KeychainError: LocalizedError, Sendable {
     }
 }
 
-public final class KeychainTokenStore: TokenStore, Sendable {
+public final class KeychainTokenStore: TokenStore, @unchecked Sendable {
     private let service: String
+    // In-memory cache so the Keychain (and any macOS access prompt) is hit
+    // at most once per account per app session.
+    private let lock = NSLock()
+    private var cache: [String: OAuthTokenBundle?] = [:]
 
     public init(service: String = "com.projecthub.macos.oauth") {
         self.service = service
@@ -71,9 +75,17 @@ public final class KeychainTokenStore: TokenStore, Sendable {
         guard status == errSecSuccess else {
             throw KeychainError.unexpectedStatus(status)
         }
+        lock.lock(); cache[account] = .some(token); lock.unlock()
     }
 
     public func load(for account: String) throws -> OAuthTokenBundle? {
+        lock.lock()
+        if let cached = cache[account] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -84,12 +96,15 @@ public final class KeychainTokenStore: TokenStore, Sendable {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
+            lock.lock(); cache[account] = .some(nil); lock.unlock()
             return nil
         }
         guard status == errSecSuccess, let data = result as? Data else {
             throw KeychainError.unexpectedStatus(status)
         }
-        return try JSONDecoder().decode(OAuthTokenBundle.self, from: data)
+        let token = try JSONDecoder().decode(OAuthTokenBundle.self, from: data)
+        lock.lock(); cache[account] = .some(token); lock.unlock()
+        return token
     }
 
     public func delete(for account: String) throws {
@@ -102,6 +117,7 @@ public final class KeychainTokenStore: TokenStore, Sendable {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)
         }
+        lock.lock(); cache[account] = .some(nil); lock.unlock()
     }
 }
 

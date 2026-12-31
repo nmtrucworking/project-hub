@@ -30,7 +30,8 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("PDFKit"),
                 .linkedFramework("EventKit"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

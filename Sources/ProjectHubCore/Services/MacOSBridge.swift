@@ -221,12 +221,13 @@ public enum MacOSBridge {
     @MainActor
     public static func launchProjectWorkspace(
         launchers: [AppLauncher],
-        shortcuts: [FinderShortcut]
+        shortcuts: [FinderShortcut],
+        onlyAutoLaunch: Bool = true
     ) -> (launchedCount: Int, errors: [String]) {
         var count = 0
         var errors: [String] = []
 
-        for launcher in launchers where launcher.autoLaunch {
+        for launcher in launchers where (!onlyAutoLaunch || launcher.autoLaunch) {
             do {
                 try launch(launcher)
                 count += 1
@@ -235,7 +236,7 @@ public enum MacOSBridge {
             }
         }
 
-        for shortcut in shortcuts where shortcut.autoLaunch {
+        for shortcut in shortcuts where (!onlyAutoLaunch || shortcut.autoLaunch) {
             do {
                 try openShortcut(shortcut)
                 count += 1
@@ -245,6 +246,39 @@ public enum MacOSBridge {
         }
 
         return (count, errors)
+    }
+
+    /// Returns regular GUI apps currently open on this Mac (excluding ProjectHub & Finder) for 1-click pinning.
+    @MainActor
+    public static func runningRegularApplications() -> [InstalledAppInfo] {
+        let selfBundle = Bundle.main.bundleURL.standardizedFileURL.path
+        var seen = Set<String>()
+        var results: [InstalledAppInfo] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let url = app.bundleURL else { continue }
+            let path = url.standardizedFileURL.path
+            if path == selfBundle || path.hasSuffix("/Finder.app") || seen.contains(path) {
+                continue
+            }
+            seen.insert(path)
+            let name = app.localizedName ?? url.deletingPathExtension().lastPathComponent
+            results.append(InstalledAppInfo(name: name, path: path, category: "Đang mở"))
+        }
+        return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    @MainActor
+    public static func clipboardFileURLs() -> [URL] {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            return urls
+        }
+        return []
+    }
+
+    @MainActor
+    public static func clipboardString() -> String? {
+        NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Discovery: Installed Apps & Local OneDrive
@@ -300,9 +334,25 @@ public enum MacOSBridge {
         return roots.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    public static func defaultOneDriveBackupDirectory() -> URL? {
+    public static func defaultOneDriveBackupDirectory(customFolder: String? = nil) -> URL? {
+        if let custom = customFolder?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
         guard let root = discoverLocalOneDriveRoots().first else { return nil }
         return root.appendingPathComponent("ProjectHub-Backups", isDirectory: true)
+    }
+
+    public static func createSubfolder(named rawName: String, in parentDir: URL) throws -> URL {
+        let cleaned = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        guard !cleaned.isEmpty else {
+            throw MacOSBridgeError.launchFailed("Tên thư mục không hợp lệ")
+        }
+        let target = parentDir.appendingPathComponent(cleaned, isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        return target
     }
 
     // MARK: - Native Icons & Panels
@@ -353,13 +403,224 @@ public enum MacOSBridge {
     }
 
     @MainActor
-    public static func pickSQLiteFileForRestore() -> URL? {
+    public static func pickSQLiteFileForRestore(initialDirectory: URL? = nil) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Khôi phục bản sao lưu"
-        panel.directoryURL = defaultOneDriveBackupDirectory()
+        panel.directoryURL = initialDirectory ?? defaultOneDriveBackupDirectory()
         return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    @MainActor
+    public static func pickJSONFileForImport() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "Nhập JSON Snapshot"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    @MainActor
+    public static func pickBackupDirectory(initialDirectory: URL? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Chọn thư mục sao lưu"
+        panel.directoryURL = initialDirectory ?? discoverLocalOneDriveRoots().first
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    // MARK: - User Avatar Image Selection & Processing
+
+    @MainActor
+    public static func pickAvatarImage(prompt: String = "Chọn ảnh đại diện") -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        panel.prompt = prompt
+        panel.directoryURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    @MainActor
+    public static func avatarImageFromPasteboard() -> NSImage? {
+        let pb = NSPasteboard.general
+        if let objects = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = objects.first {
+            return first
+        }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstURL = urls.first,
+           let img = NSImage(contentsOf: firstURL) {
+            return img
+        }
+        return nil
+    }
+
+    /// Center-crops any image to a square and downscales cleanly to at most `maxDimension` px for crisp, lightweight SQLite storage.
+    public static func processAvatarImage(from url: URL, maxDimension: CGFloat = 256) -> Data? {
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        return processAvatarImage(nsImage: image, maxDimension: maxDimension)
+    }
+
+    public static func processAvatarImage(from data: Data, maxDimension: CGFloat = 256) -> Data? {
+        guard let image = NSImage(data: data) else { return nil }
+        return processAvatarImage(nsImage: image, maxDimension: maxDimension)
+    }
+
+    public static func processAvatarImage(nsImage: NSImage, maxDimension: CGFloat = 256) -> Data? {
+        var proposedRect = NSRect(origin: .zero, size: nsImage.size)
+        guard let cgImage = nsImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let srcW = CGFloat(cgImage.width)
+        let srcH = CGFloat(cgImage.height)
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let side = min(srcW, srcH)
+        let cropRect = CGRect(
+            x: floor((srcW - side) / 2.0),
+            y: floor((srcH - side) / 2.0),
+            width: floor(side),
+            height: floor(side)
+        )
+        guard let cropped = cgImage.cropping(to: cropRect) else { return nil }
+
+        let targetPx = Int(min(maxDimension, max(64, side)).rounded())
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetPx,
+            pixelsHigh: targetPx,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: targetPx, height: targetPx)
+
+        NSGraphicsContext.saveGraphicsState()
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            NSGraphicsContext.restoreGraphicsState()
+            return nil
+        }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        let drawRect = NSRect(x: 0, y: 0, width: targetPx, height: targetPx)
+        NSImage(cgImage: cropped, size: drawRect.size).draw(
+            in: drawRect,
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Preserve transparency for PNG logos/stickers if reasonably small; otherwise compact high-quality JPEG.
+        let hasAlpha: Bool
+        switch cropped.alphaInfo {
+        case .premultipliedFirst, .premultipliedLast, .first, .last:
+            hasAlpha = true
+        default:
+            hasAlpha = false
+        }
+
+        if hasAlpha, let png = rep.representation(using: .png, properties: [:]), png.count <= 180_000 {
+            return png
+        }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86])
+            ?? rep.representation(using: .png, properties: [:])
+    }
+
+    /// Aspect-fits any brand logo into a square canvas (preserving wide/tall logos without clipping edges or text).
+    public static func processLogoImage(from url: URL, maxDimension: CGFloat = 256) -> Data? {
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        return processLogoImage(nsImage: image, maxDimension: maxDimension)
+    }
+
+    public static func processLogoImage(from data: Data, maxDimension: CGFloat = 256) -> Data? {
+        guard let image = NSImage(data: data) else { return nil }
+        return processLogoImage(nsImage: image, maxDimension: maxDimension)
+    }
+
+    public static func processLogoImage(nsImage: NSImage, maxDimension: CGFloat = 256) -> Data? {
+        var proposedRect = NSRect(origin: .zero, size: nsImage.size)
+        guard let cgImage = nsImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let srcW = CGFloat(cgImage.width)
+        let srcH = CGFloat(cgImage.height)
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        // If already nearly square (within 5%), fill cleanly; otherwise aspect-fit onto a transparent square canvas.
+        let longest = max(srcW, srcH)
+        let targetPx = Int(min(maxDimension, max(64, longest)).rounded())
+        let scale = CGFloat(targetPx) / longest
+        let drawW = (srcW * scale).rounded()
+        let drawH = (srcH * scale).rounded()
+        let drawX = floor((CGFloat(targetPx) - drawW) / 2.0)
+        let drawY = floor((CGFloat(targetPx) - drawH) / 2.0)
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetPx,
+            pixelsHigh: targetPx,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: targetPx, height: targetPx)
+
+        NSGraphicsContext.saveGraphicsState()
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            NSGraphicsContext.restoreGraphicsState()
+            return nil
+        }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        NSColor.clear.setFill()
+        NSRect(x: 0, y: 0, width: targetPx, height: targetPx).fill()
+
+        let drawRect = NSRect(x: drawX, y: drawY, width: drawW, height: drawH)
+        NSImage(cgImage: cgImage, size: NSSize(width: srcW, height: srcH)).draw(
+            in: drawRect,
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        let isSquareOpaque: Bool
+        switch cgImage.alphaInfo {
+        case .premultipliedFirst, .premultipliedLast, .first, .last:
+            isSquareOpaque = false
+        default:
+            isSquareOpaque = abs(srcW - srcH) / longest < 0.02
+        }
+
+        if !isSquareOpaque, let png = rep.representation(using: .png, properties: [:]), png.count <= 220_000 {
+            return png
+        }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
+            ?? rep.representation(using: .png, properties: [:])
     }
 }

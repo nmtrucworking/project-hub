@@ -8,34 +8,34 @@ struct IntegrationsView: View {
     @State private var msTenantId = "common"
     @State private var googleClientId = ""
     @State private var googleClientSecret = ""
+    @State private var autoBackupEnabled = true
+    @State private var preferredBackupFolder = ""
+    @State private var autoCheckUpdates = true
+    @State private var updateGitHubRepo = "nmtrucworking/project-hub"
+    @State private var updateGitHubToken = ""
     @State private var showOneDriveGuide = false
     @State private var showGoogleGuide = false
+    @State private var pendingRestoreBackup: BackupFileInfo?
+    @State private var showImportJSONConfirm = false
+    @Environment(\.appTheme) private var theme
+    @State private var didLoadInitialSettings = false
+    @State private var autoSaveIndicator = ""
+    @State private var autoSaveTask: Task<Void, Never>?
 
-    private var recentBackups: [URL] {
-        guard let dir = MacOSBridge.defaultOneDriveBackupDirectory(),
-              let items = try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-              ) else { return [] }
-        return items
-            .filter { $0.pathExtension == "sqlite" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    private var settingsChangeKey: String {
+        [
+            msClientId, msTenantId, googleClientId, googleClientSecret,
+            preferredBackupFolder, updateGitHubRepo, updateGitHubToken
+        ].joined(separator: "|")
+    }
+
+    private var recentBackups: [BackupFileInfo] {
+        store.systemCache.recentBackups
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Tích hợp & Sao lưu")
-                        .font(.system(size: 26, weight: .semibold))
-                        .tracking(-0.3)
-                    Text("Dữ liệu lưu cục bộ bằng SQLite trên máy Mac, đồng bộ OneDrive, Google Calendar và Google Drive.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-
-                // 1. Local SQLite & OneDrive Instant Backup (macOS System Settings grouped list style)
                 CleanSection("Cơ sở dữ liệu Local-First (SQLite)") {
                     HairlineSurface(cornerRadius: 10) {
                         VStack(spacing: 0) {
@@ -52,15 +52,46 @@ struct IntegrationsView: View {
                             Divider().padding(.leading, 16)
 
                             settingsRow(
-                                title: "OneDrive đồng bộ cục bộ",
-                                subtitle: store.localOneDriveRoots.isEmpty
-                                    ? "Chưa phát hiện thư mục OneDrive trên máy"
-                                    : store.localOneDriveRoots.map(\.lastPathComponent).joined(separator: ", ")
+                                title: "Tự động sao lưu định kỳ (mỗi 12 giờ)",
+                                subtitle: store.oauthSettings.lastAutoBackupAt.map { "Lần tự sao lưu gần nhất: \(UIStyle.dateTime($0)) · Tự dọn giữ 15 bản" }
+                                    ?? "Tự động tạo bản snapshot SQLite khi mở app nếu đã qua 12 giờ"
                             ) {
-                                HStack(spacing: 8) {
-                                    if let first = store.localOneDriveRoots.first {
-                                        Button("Mở thư mục") {
-                                            try? MacOSBridge.revealInFinder(path: first.path)
+                                Toggle("", isOn: $autoBackupEnabled)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .onChange(of: autoBackupEnabled) { _, newValue in
+                                        var updated = store.oauthSettings
+                                        updated.autoBackupToOneDrive = newValue
+                                        store.saveOAuthSettings(updated, silent: true)
+                                    }
+                            }
+
+                            Divider().padding(.leading, 16)
+
+                            settingsRow(
+                                title: "Thư mục lưu bản sao lưu",
+                                subtitle: store.backupDirectoryURL().map { UIStyle.prettyPath($0.path) }
+                                    ?? "Chưa phát hiện OneDrive — hãy chọn thư mục sao lưu tùy chỉnh"
+                            ) {
+                                HStack(spacing: 6) {
+                                    if !preferredBackupFolder.isEmpty {
+                                        Button("Mặc định") {
+                                            preferredBackupFolder = ""
+                                            saveSettings()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                    Button("Chọn thư mục...") {
+                                        if let picked = MacOSBridge.pickBackupDirectory(initialDirectory: store.backupDirectoryURL()) {
+                                            preferredBackupFolder = picked.path
+                                            saveSettings()
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                    if let dir = store.backupDirectoryURL(), FileManager.default.fileExists(atPath: dir.path) {
+                                        Button("Mở") {
+                                            try? MacOSBridge.revealInFinder(path: dir.path)
                                         }
                                         .controlSize(.small)
                                     }
@@ -69,22 +100,24 @@ struct IntegrationsView: View {
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
-                                    .disabled(store.localOneDriveRoots.isEmpty)
+                                    .disabled(store.backupDirectoryURL() == nil)
                                 }
                             }
 
                             Divider().padding(.leading, 16)
 
                             settingsRow(
-                                title: "Sao lưu & Khôi phục thủ công",
-                                subtitle: recentBackups.first.map { "Bản gần nhất: \($0.lastPathComponent)" } ?? "Xuất .sqlite, JSON hoặc khôi phục từ bản cũ"
+                                title: "Sao lưu, Xuất & Nhập thủ công",
+                                subtitle: "Hỗ trợ .sqlite và JSON snapshot (tự tạo bản an toàn trước khi khôi phục)"
                             ) {
                                 HStack(spacing: 6) {
-                                    Button("Lưu ra Finder...") { store.backupToFinder() }
+                                    Button("Lưu .sqlite...") { store.backupToFinder() }
                                         .controlSize(.small)
                                     Button("Xuất JSON") { store.exportJSONSnapshot() }
                                         .controlSize(.small)
-                                    Button("Khôi phục...") { store.restoreFromSQLiteFile() }
+                                    Button("Nhập JSON...") { showImportJSONConfirm = true }
+                                        .controlSize(.small)
+                                    Button("Khôi phục .sqlite...") { store.restoreFromSQLiteFile() }
                                         .controlSize(.small)
                                 }
                             }
@@ -92,11 +125,75 @@ struct IntegrationsView: View {
                     }
                 }
 
-                // 2. Microsoft OneDrive Cloud API
+                if !recentBackups.isEmpty {
+                    CleanSection("Các bản sao lưu gần đây", count: recentBackups.count) {
+                        Button("Làm mới") {
+                            store.systemCache.refreshRecentOneDriveBackups(customFolder: store.oauthSettings.preferredBackupFolder)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } content: {
+                        HairlineSurface(cornerRadius: 10) {
+                            VStack(spacing: 0) {
+                                let visible = Array(recentBackups.prefix(8))
+                                ForEach(Array(visible.enumerated()), id: \.element.id) { idx, info in
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "externaldrive.fill.badge.checkmark")
+                                            .foregroundStyle(Color(hex: "#1F8A65"))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(info.fileName)
+                                                .font(.system(size: 12.5, weight: .medium).monospaced())
+                                            HStack(spacing: 8) {
+                                                Text(info.formattedSize)
+                                                if let mod = info.modifiedAt {
+                                                    Text("· \(UIStyle.dateTime(mod))")
+                                                }
+                                            }
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("Khôi phục") {
+                                            pendingRestoreBackup = info
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+
+                                        Button {
+                                            try? MacOSBridge.revealInFinder(path: info.url.path)
+                                        } label: {
+                                            Image(systemName: "folder").font(.caption)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                        .help("Hiện trong Finder")
+
+                                        Button {
+                                            store.deleteBackupFile(info)
+                                        } label: {
+                                            Image(systemName: "trash").font(.caption)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                        .help("Xóa bản sao lưu này")
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+
+                                    if idx < visible.count - 1 {
+                                        Divider().padding(.leading, 40)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 CleanSection("Microsoft OneDrive — Graph API (Ưu tiên chính)") {
                     QuietBadge(
                         text: store.oneDriveToken != nil ? "Đã kết nối Cloud" : (store.localOneDriveRoots.isEmpty ? "Chưa kết nối" : "Đang dùng Local Sync"),
-                        color: store.oneDriveToken != nil ? Color(hex: "#1F8A65") : Color(hex: "#2F66D0")
+                        color: store.oneDriveToken != nil ? UIStyle.success : theme.accent
                     )
                 } content: {
                     HairlineSurface(cornerRadius: 10, padding: 16) {
@@ -150,10 +247,8 @@ struct IntegrationsView: View {
                             .foregroundStyle(.secondary)
 
                             HStack {
-                                Button("Lưu cấu hình") { saveSettings() }
-                                    .controlSize(.small)
                                 Button {
-                                    saveSettings()
+                                    saveSettings(silent: true)
                                     Task { await store.signInOneDrive() }
                                 } label: {
                                     Label("Đăng nhập Microsoft OneDrive", systemImage: "person.badge.key")
@@ -161,12 +256,16 @@ struct IntegrationsView: View {
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                                 .disabled(msClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
+
+                                Spacer()
+                                Text("Tự động lưu khi bạn gõ")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                     }
                 }
 
-                // 3. Google Calendar & Google Drive API
                 CleanSection("Google Calendar & Google Drive") {
                     QuietBadge(
                         text: store.googleToken != nil ? "Đã kết nối Google" : "Chưa đăng nhập",
@@ -226,10 +325,8 @@ struct IntegrationsView: View {
                             .foregroundStyle(.secondary)
 
                             HStack(spacing: 10) {
-                                Button("Lưu cấu hình") { saveSettings() }
-                                    .controlSize(.small)
                                 Button {
-                                    saveSettings()
+                                    saveSettings(silent: true)
                                     Task { await store.signInGoogle() }
                                 } label: {
                                     Label("Đăng nhập Google", systemImage: "globe")
@@ -250,16 +347,187 @@ struct IntegrationsView: View {
                         }
                     }
                 }
+
+                CleanSection("Cập nhật ứng dụng (Local Build & GitHub Releases)") {
+                    if let update = store.availableUpdate {
+                        QuietBadge(text: "Có bản mới v\(update.latestVersion)", color: Color(hex: "#1F8A65"))
+                    } else {
+                        QuietBadge(text: "v\(store.currentAppVersion) (Build \(store.currentAppBuild))", color: .secondary, showDot: false)
+                    }
+                } content: {
+                    HairlineSurface(cornerRadius: 10) {
+                        VStack(spacing: 0) {
+                            settingsRow(
+                                title: "Phiên bản hiện tại: v\(store.currentAppVersion) (Build \(store.currentAppBuild))",
+                                subtitle: store.lastUpdateCheckSummary
+                                    ?? store.oauthSettings.lastUpdateCheckAt.map { "Kiểm tra gần nhất: \(UIStyle.dateTime($0))" }
+                                    ?? "Tự động theo dõi bản build mới trên máy & GitHub Releases"
+                            ) {
+                                HStack(spacing: 8) {
+                                    if store.isCheckingUpdates {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                    if store.availableUpdate != nil {
+                                        Button("Xem bản cập nhật") {
+                                            store.isUpdateSheetPresented = true
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Color(hex: "#1F8A65"))
+                                        .controlSize(.small)
+                                    }
+                                    Button("Kiểm tra ngay") {
+                                        saveSettings()
+                                        Task { await store.checkForUpdates(userInitiated: true) }
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(store.isCheckingUpdates)
+                                }
+                            }
+
+                            Divider().padding(.leading, 16)
+
+                            settingsRow(
+                                title: "Tự động kiểm tra & thông báo khi có bản cập nhật",
+                                subtitle: "Hiển thị banner trong app và macOS Notification Center khi phát hiện bản build mới hoặc GitHub Release mới"
+                            ) {
+                                Toggle("", isOn: $autoCheckUpdates)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .onChange(of: autoCheckUpdates) { _, newValue in
+                                        var updated = store.oauthSettings
+                                        updated.autoCheckUpdates = newValue
+                                        store.saveOAuthSettings(updated, silent: true)
+                                    }
+                            }
+
+                            Divider().padding(.leading, 16)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("GitHub Repository (owner/repo)")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        TextField("nmtrucworking/project-hub", text: $updateGitHubRepo)
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("GitHub Token (tùy chọn nếu repo Private)")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        SecureField("ghp_...", text: $updateGitHubToken)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 230)
+                                    }
+                                }
+                                HStack {
+                                    Text("Tự động lưu cấu hình cập nhật")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                    Spacer()
+                                    if !store.oauthSettings.skippedUpdateVersion.isEmpty {
+                                        Button("Hiện lại bản đã bỏ qua (v\(store.oauthSettings.skippedUpdateVersion))") {
+                                            var updated = store.oauthSettings
+                                            updated.skippedUpdateVersion = ""
+                                            store.saveOAuthSettings(updated, silent: true)
+                                            Task { await store.checkForUpdates(userInitiated: true) }
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .padding(16)
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 28)
-            .padding(.vertical, 24)
+            .padding(.vertical, 20)
             .frame(maxWidth: 820, alignment: .leading)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Tích hợp & Sao lưu")
+                            .font(.system(size: 22, weight: .semibold))
+                            .tracking(-0.3)
+                        Text("Local-first SQLite, Microsoft OneDrive, Google Calendar và Google Drive")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !autoSaveIndicator.isEmpty {
+                        Text(autoSaveIndicator)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 13)
+                Divider()
+            }
+            .background(ThemedHeaderBackground())
+        }
         .onAppear {
+            didLoadInitialSettings = false
             msClientId = store.oauthSettings.microsoftClientId
             msTenantId = store.oauthSettings.microsoftTenantId.isEmpty ? "common" : store.oauthSettings.microsoftTenantId
             googleClientId = store.oauthSettings.googleClientId
             googleClientSecret = store.oauthSettings.googleClientSecret
+            autoBackupEnabled = store.oauthSettings.autoBackupToOneDrive
+            preferredBackupFolder = store.oauthSettings.preferredBackupFolder
+            autoCheckUpdates = store.oauthSettings.autoCheckUpdates
+            updateGitHubRepo = store.oauthSettings.updateGitHubRepo.isEmpty ? "nmtrucworking/project-hub" : store.oauthSettings.updateGitHubRepo
+            updateGitHubToken = store.oauthSettings.updateGitHubToken
+            store.systemCache.refreshRecentOneDriveBackups(customFolder: store.oauthSettings.preferredBackupFolder)
+            DispatchQueue.main.async {
+                didLoadInitialSettings = true
+            }
+        }
+        .onChange(of: settingsChangeKey) { _, _ in
+            guard didLoadInitialSettings else { return }
+            scheduleAutoSave()
+        }
+        .onDisappear {
+            autoSaveTask?.cancel()
+            if didLoadInitialSettings {
+                saveSettings(silent: true)
+            }
+        }
+        .confirmationDialog(
+            "Khôi phục từ \"\(pendingRestoreBackup?.fileName ?? "")\"?",
+            isPresented: Binding(
+                get: { pendingRestoreBackup != nil },
+                set: { if !$0 { pendingRestoreBackup = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Khôi phục dữ liệu", role: .destructive) {
+                if let info = pendingRestoreBackup {
+                    store.restoreFromBackupURL(info.url)
+                    pendingRestoreBackup = nil
+                }
+            }
+            Button("Hủy", role: .cancel) { pendingRestoreBackup = nil }
+        } message: {
+            Text("ProjectHub sẽ tự động tạo 1 bản sao lưu an toàn của dữ liệu hiện tại trước khi khôi phục.")
+        }
+        .confirmationDialog(
+            "Nhập dữ liệu từ JSON Snapshot?",
+            isPresented: $showImportJSONConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Thay thế toàn bộ dữ liệu hiện tại", role: .destructive) {
+                store.importJSONSnapshot(replaceExisting: true)
+            }
+            Button("Gộp thêm vào dữ liệu hiện có") {
+                store.importJSONSnapshot(replaceExisting: false)
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("ProjectHub sẽ tự động tạo bản sao lưu an toàn (SafetyBackup) trước khi nhập tệp JSON.")
         }
     }
 
@@ -285,12 +553,28 @@ struct IntegrationsView: View {
         .padding(.vertical, 12)
     }
 
-    private func saveSettings() {
+    private func scheduleAutoSave() {
+        autoSaveIndicator = "Đang tự lưu..."
+        autoSaveTask?.cancel()
+        autoSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            saveSettings(silent: true)
+            autoSaveIndicator = "Đã tự động lưu"
+        }
+    }
+
+    private func saveSettings(silent: Bool = false) {
         var settings = store.oauthSettings
         settings.microsoftClientId = msClientId.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.microsoftTenantId = msTenantId.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.googleClientId = googleClientId.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.googleClientSecret = googleClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.saveOAuthSettings(settings)
+        settings.autoBackupToOneDrive = autoBackupEnabled
+        settings.preferredBackupFolder = preferredBackupFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.autoCheckUpdates = autoCheckUpdates
+        settings.updateGitHubRepo = updateGitHubRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.updateGitHubToken = updateGitHubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.saveOAuthSettings(settings, silent: silent)
     }
 }

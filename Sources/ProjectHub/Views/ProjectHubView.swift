@@ -28,32 +28,33 @@ struct ProjectHubView: View {
     @State private var selectedTab: ProjectHubTab = .cockpit
     @State private var isDropTargeted = false
 
-    // Inline Quick-Add & Auto-save Notes
-    @State private var quickTaskTitle = ""
     @State private var kanbanQuickAddColumn: TaskStatus?
-    @State private var kanbanQuickAddText = ""
-    @State private var notesDraft = ""
-    @State private var notesSaveState: String = ""
-    @State private var notesDebounceTask: Task<Void, Never>?
-
-    // Hover states
-    @State private var hoveredLauncherId: UUID?
-    @State private var hoveredShortcutId: UUID?
-    @State private var hoveredTaskId: UUID?
     @State private var dropTargetedColumn: TaskStatus?
 
-    // Modals & Filters
+    /// Keeps freshly completed tasks visible in place with strikethrough + toggle-back so ticking a task never abruptly vanishes.
+    @State private var sessionCompletedIds: Set<UUID> = []
+    @State private var isCockpitCompletedExpanded = false
+
     @State private var isEditingProject = false
     @State private var editingTask: TaskItem?
     @State private var isAddingTask = false
     @State private var isAddingMilestone = false
+    @State private var editingMilestone: Milestone?
+    @State private var editingShortcut: FinderShortcut?
+    @State private var isCreatingFolder = false
+    @State private var shortcutCategoryFilter: String? = nil
     @State private var isAddingLauncher = false
     @State private var editingLauncher: AppLauncher?
     @State private var isAddingCloudLink = false
+    @State private var editingCloudLink: CloudLink?
     @State private var remoteBrowserProvider: CloudProvider?
     @State private var taskViewMode = 0
     @State private var taskSearchQuery = ""
+    @State private var taskPriorityFilter: PriorityLevel? = nil
+    @State private var taskHideDone = false
+    @State private var taskSortMode = 0 // 0 = Manual, 1 = Due Date, 2 = Priority
     @State private var reportExtraNote = ""
+    @Environment(\.appTheme) private var theme
 
     private var metrics: ProjectMetrics { store.metrics(for: project) }
     private var projectTasks: [TaskItem] { store.tasks(for: project.id) }
@@ -68,104 +69,82 @@ struct ProjectHubView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            unifiedHeader
-
-            Divider()
-
-            ZStack {
-                switch selectedTab {
-                case .cockpit:
-                    cockpitView
-                case .tasks:
-                    tasksView
-                case .assets:
-                    assetsHubView
-                case .report:
-                    projectReportView
-                }
-
-                // Crisp full-area Finder drop overlay when dragging files over the project
-                if isDropTargeted {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(accent.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
-                        )
-                        .overlay {
-                            VStack(spacing: 8) {
-                                Image(systemName: "arrow.down.doc.fill")
-                                    .font(.system(size: 30))
-                                    .foregroundStyle(accent)
-                                Text("Thả tệp hoặc thư mục Finder để gắn Shortlink")
-                                    .font(.headline)
-                            }
-                            .padding(24)
-                            .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .padding(16)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
+        ZStack {
+            switch selectedTab {
+            case .cockpit:
+                cockpitView
+            case .tasks:
+                tasksView
+            case .assets:
+                assetsHubView
+            case .report:
+                projectReportView
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleFileDrop(providers: providers)
+
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(accent.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    )
+                    .overlay {
+                        VStack(spacing: 8) {
+                            Image(systemName: "arrow.down.doc.fill")
+                                .font(.system(size: 30))
+                                .foregroundStyle(accent)
+                            Text("Thả thư mục, tệp Finder, ứng dụng (.app) hoặc liên kết Web")
+                                .font(.headline)
+                            Text("ProjectHub tự phân loại: .app → Ứng dụng, URL → Cloud, thư mục/tệp → Shortlink")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(24)
+                        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .padding(16)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
         }
-        .onAppear {
-            notesDraft = project.notes
-            notesSaveState = ""
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // True Apple translucent sticky glass header (content scrolls smoothly behind!)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            unifiedGlassHeader
+        }
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
+            handleSmartDrop(providers: providers)
         }
         .onChange(of: project.id) { _, _ in
-            notesDebounceTask?.cancel()
-            notesDraft = project.notes
-            notesSaveState = ""
+            shortcutCategoryFilter = nil
+            sessionCompletedIds.removeAll()
+            isCockpitCompletedExpanded = false
         }
-        .sheet(isPresented: $isEditingProject) {
-            ProjectEditorSheet(store: store, project: project)
-        }
-        .sheet(isPresented: $isAddingTask) {
-            TaskEditorSheet(store: store, projectId: project.id, task: nil)
-        }
-        .sheet(item: $editingTask) { task in
-            TaskEditorSheet(store: store, projectId: project.id, task: task)
-        }
-        .sheet(isPresented: $isAddingMilestone) {
-            MilestoneEditorSheet(store: store, projectId: project.id)
-        }
-        .sheet(isPresented: $isAddingLauncher) {
-            AppLauncherEditorSheet(store: store, projectId: project.id, launcher: nil)
-        }
-        .sheet(item: $editingLauncher) { launcher in
-            AppLauncherEditorSheet(store: store, projectId: project.id, launcher: launcher)
-        }
-        .sheet(isPresented: $isAddingCloudLink) {
-            CloudLinkEditorSheet(store: store, projectId: project.id)
-        }
-        .sheet(item: $remoteBrowserProvider) { provider in
-            RemoteFileBrowserSheet(store: store, projectId: project.id, provider: provider)
-        }
+        .sheet(isPresented: $isEditingProject) { ProjectEditorSheet(store: store, project: project) }
+        .sheet(isPresented: $isAddingTask) { TaskEditorSheet(store: store, projectId: project.id, task: nil) }
+        .sheet(item: $editingTask) { task in TaskEditorSheet(store: store, projectId: project.id, task: task) }
+        .sheet(isPresented: $isAddingMilestone) { MilestoneEditorSheet(store: store, projectId: project.id) }
+        .sheet(item: $editingMilestone) { ms in MilestoneEditorSheet(store: store, projectId: project.id, milestone: ms) }
+        .sheet(item: $editingShortcut) { sc in FinderShortcutEditorSheet(store: store, shortcut: sc) }
+        .sheet(isPresented: $isCreatingFolder) { CreateProjectFolderSheet(store: store, project: project) }
+        .sheet(isPresented: $isAddingLauncher) { AppLauncherEditorSheet(store: store, projectId: project.id, launcher: nil) }
+        .sheet(item: $editingLauncher) { launcher in AppLauncherEditorSheet(store: store, projectId: project.id, launcher: launcher) }
+        .sheet(isPresented: $isAddingCloudLink) { CloudLinkEditorSheet(store: store, projectId: project.id) }
+        .sheet(item: $editingCloudLink) { link in CloudLinkEditorSheet(store: store, projectId: project.id, link: link) }
+        .sheet(item: $remoteBrowserProvider) { provider in RemoteFileBrowserSheet(store: store, projectId: project.id, provider: provider) }
     }
 
-    // MARK: - Single Unified Header + Underline Tab Strip
+    // MARK: - Unified Translucent Apple Glass Header + Animated Underline Tabs
 
-    private var unifiedHeader: some View {
+    private var unifiedGlassHeader: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 14) {
-                // Minimal tactile project icon
-                Image(systemName: project.iconName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .frame(width: 34, height: 34)
-                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(accent.opacity(0.22), lineWidth: 0.75))
+                ProjectLogoView(project: project, size: 36, cornerRadius: 9)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(project.name)
-                            .font(.system(size: 19, weight: .semibold))
+                            .font(.system(size: 18.5, weight: .semibold))
                             .tracking(-0.3)
                             .lineLimit(1)
 
@@ -183,12 +162,10 @@ struct ProjectHubView: View {
 
                     HStack(spacing: 10) {
                         if !project.summary.isEmpty {
-                            Text(project.summary)
-                                .lineLimit(1)
+                            Text(project.summary).lineLimit(1)
                         }
                         if let due = project.dueDate {
-                            Text("· Hạn \(UIStyle.shortDate(due))")
-                                .monospacedDigit()
+                            Text("· Hạn \(UIStyle.shortDate(due))").monospacedDigit()
                         }
                     }
                     .font(.system(size: 12))
@@ -197,102 +174,113 @@ struct ProjectHubView: View {
 
                 Spacer()
 
-                // Quiet status switcher
-                Menu {
-                    ForEach(ProjectStatus.allCases) { st in
-                        Button {
+                StyledMenu(alignment: .trailing, entries: {
+                    ProjectStatus.allCases.map { st in
+                        .item(
+                            title: st.displayName,
+                            systemImage: st.systemImage,
+                            isSelected: st == project.status
+                        ) {
                             var copy = project
                             copy.status = st
                             store.saveProject(copy)
-                        } label: {
-                            Label(st.displayName, systemImage: st.systemImage)
                         }
                     }
-                } label: {
-                    QuietBadge(text: project.status.displayName, color: UIStyle.color(for: project.status))
+                }) {
+                    QuietBadge(
+                        text: project.status.displayName,
+                        color: theme.color(for: project.status),
+                        showChevron: true
+                    )
                 }
-                .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Đổi trạng thái dự án")
 
-                // Inline slim progress
                 HStack(spacing: 7) {
-                    LinearSlimProgress(progress: metrics.completionRate, tint: accent, height: 5)
-                        .frame(width: 64)
+                    LinearSlimProgress(progress: metrics.completionRate, tint: accent, height: 4.5)
+                        .frame(width: 62)
                     Text("\(metrics.completionPercentage)%")
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
+                .fixedSize()
 
-                // Signature 1-click Workspace Launch Button
+                let totalTools = projectLaunchers.count + projectShortcuts.count
                 Button {
                     store.launchWorkspace(for: project.id)
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 11))
-                        Text(autoLaunchCount > 0 ? "Mở bộ công cụ (\(autoLaunchCount))" : "Mở bộ công cụ")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Image(systemName: "bolt.fill").font(.system(size: 11))
+                        Text(
+                            autoLaunchCount > 0
+                                ? "Mở bộ công cụ (\(autoLaunchCount))"
+                                : (totalTools > 0 ? "Mở tất cả (\(totalTools))" : "Mở bộ công cụ")
+                        )
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(accent)
-                .controlSize(.regular)
-                .help("Khởi chạy đồng loạt các ứng dụng và thư mục Finder đã đánh dấu Tia sét")
+                .fixedSize()
+                .help("Khởi chạy các ứng dụng và thư mục Finder (nếu chưa bật tia sét sẽ mở toàn bộ công cụ của dự án)")
 
-                Menu {
-                    Button("Chỉnh sửa dự án...") { isEditingProject = true }
-                    Button("Xuất báo cáo PDF...") { store.exportPDFReport(projectId: project.id) }
-                    Divider()
-                    Button("Xóa dự án", role: .destructive) { store.deleteProject(project) }
-                } label: {
+                StyledMenu(alignment: .trailing, entries: {
+                    [
+                        .item(title: "Chỉnh sửa dự án...", systemImage: "pencil") { isEditingProject = true },
+                        .item(title: "Nhân bản dự án", systemImage: "doc.on.doc") { store.duplicateProject(project) },
+                        .item(title: "Xuất báo cáo PDF...", systemImage: "doc.richtext") { store.exportPDFReport(projectId: project.id) },
+                        .divider,
+                        .item(title: "Xóa dự án", systemImage: "trash", isDestructive: true) { store.requestDeleteProject(project) }
+                    ]
+                }) {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
                 }
-                .menuStyle(.borderlessButton)
-                .frame(width: 24)
+                .fixedSize()
+                .help("Tùy chọn dự án")
             }
             .padding(.horizontal, 24)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
 
-            // Integrated Underline Tab Strip (Linear / Xcode craft)
             HStack(spacing: 4) {
                 ForEach(ProjectHubTab.allCases) { tab in
                     let isSelected = selectedTab == tab
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            selectedTab = tab
-                        }
+                        // Swap tab content instantly; only the underline animates (scoped below).
+                        selectedTab = tab
                     } label: {
-                        VStack(spacing: 7) {
-                            HStack(spacing: 6) {
-                                Image(systemName: tab.symbol)
-                                    .font(.system(size: 11.5))
-                                Text(tab.rawValue)
-                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                if tab == .tasks && metrics.totalTasks > 0 {
-                                    Text("\(metrics.doneCount)/\(metrics.totalTasks)")
-                                        .font(.system(size: 10.5).monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                } else if tab == .assets && (metrics.shortcutCount + metrics.cloudLinkCount) > 0 {
-                                    Text("\(metrics.shortcutCount + metrics.cloudLinkCount)")
-                                        .font(.system(size: 10.5).monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
+                        HStack(spacing: 6) {
+                            Image(systemName: tab.symbol)
+                                .font(.system(size: 11.5))
+                            Text(tab.rawValue)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            if tab == .tasks && metrics.totalTasks > 0 {
+                                Text("\(metrics.doneCount)/\(metrics.totalTasks)")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            } else if tab == .assets && (metrics.shortcutCount + metrics.cloudLinkCount) > 0 {
+                                Text("\(metrics.shortcutCount + metrics.cloudLinkCount)")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
                             }
-                            .foregroundStyle(isSelected ? .primary : .secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 4)
-
-                            ZStack {
-                                Rectangle().fill(Color.clear).frame(height: 2)
-                                if isSelected {
-                                    Capsule()
-                                        .fill(accent)
-                                        .frame(height: 2)
-                                        .matchedGeometryEffect(id: "ActiveTabUnderline", in: tabNamespace)
-                                }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 4)
+                        .padding(.bottom, 9)
+                        .overlay(alignment: .bottom) {
+                            if isSelected {
+                                Capsule()
+                                    .fill(accent)
+                                    .frame(height: 2)
+                                    .matchedGeometryEffect(id: "ActiveTabUnderline", in: tabNamespace)
                             }
                         }
                         .contentShape(Rectangle())
@@ -300,56 +288,63 @@ struct ProjectHubView: View {
                     .buttonStyle(.plain)
                 }
 
-                Spacer()
+                Spacer(minLength: 12)
 
-                // Subtle inline utility actions
                 HStack(spacing: 6) {
                     Button {
-                        pickAndAttachFinderItems()
+                        _ = store.smartPasteFromClipboard(into: project.id)
                     } label: {
+                        Label("Dán", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Dán tệp Finder, ứng dụng hoặc liên kết Web từ Clipboard (⌘⇧V)")
+
+                    Button { pickAndAttachFinderItems() } label: {
                         Label("Finder", systemImage: "folder.badge.plus")
                             .font(.system(size: 12))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button {
-                        isAddingLauncher = true
-                    } label: {
+                    Button { isAddingLauncher = true } label: {
                         Label("App", systemImage: "plus.app")
                             .font(.system(size: 12))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button {
-                        isAddingTask = true
-                    } label: {
+                    Button { isAddingTask = true } label: {
                         Label("Việc mới", systemImage: "plus")
                             .font(.system(size: 12))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                .padding(.bottom, 6)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.bottom, 5)
             }
             .padding(.horizontal, 24)
+            .animation(AppleMotion.tabSpring, value: selectedTab)
+
+            Divider()
         }
-        .background(UIStyle.canvasBg)
+        .background(ThemedHeaderBackground(tintOverride: accent))
     }
 
-    // MARK: - 1. Cockpit View (Calm, Airy, High-Signal)
+    // MARK: - 1. Cockpit View
 
     private var cockpitView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                // Project Launchpad (macOS Dock Strip)
                 CleanSection("Bộ công cụ & Ứng dụng", count: projectLaunchers.count) {
-                    Button {
-                        isAddingLauncher = true
-                    } label: {
-                        Label("Thêm ứng dụng", systemImage: "plus")
-                            .font(.caption)
+                    Button { isAddingLauncher = true } label: {
+                        Label("Thêm ứng dụng", systemImage: "plus").font(.caption)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -357,8 +352,7 @@ struct ProjectHubView: View {
                     if projectLaunchers.isEmpty {
                         HairlineSurface(cornerRadius: 10, padding: 14) {
                             HStack {
-                                Image(systemName: "app.dashed")
-                                    .foregroundStyle(.tertiary)
+                                Image(systemName: "app.dashed").foregroundStyle(.tertiary)
                                 Text("Ghim ứng dụng macOS (Excel, Word, Blender, Android Studio, Terminal...) để bật nhanh trong 1 click.")
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(.secondary)
@@ -370,13 +364,22 @@ struct ProjectHubView: View {
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 195), spacing: 10)], spacing: 10) {
                             ForEach(projectLaunchers) { launcher in
-                                appLauncherTile(launcher)
+                                AppLauncherTileView(
+                                    launcher: launcher,
+                                    onLaunch: { store.triggerLauncher(launcher) },
+                                    onEdit: { editingLauncher = launcher },
+                                    onDelete: { store.deleteAppLauncher(launcher) },
+                                    onToggleAutoLaunch: {
+                                        var copy = launcher
+                                        copy.autoLaunch.toggle()
+                                        store.saveAppLauncher(copy)
+                                    }
+                                )
                             }
                         }
                     }
                 }
 
-                // Finder Shortlinks Hub (Signature feature)
                 CleanSection("Shortlink Finder & OneDrive", count: projectShortcuts.count) {
                     HStack(spacing: 10) {
                         if let od = store.localOneDriveRoots.first {
@@ -384,17 +387,13 @@ struct ProjectHubView: View {
                                 let urls = MacOSBridge.pickFilesOrFolders(initialDirectory: od, prompt: "Gắn từ OneDrive")
                                 store.addFinderShortcuts(urls: urls, to: project.id, category: "OneDrive")
                             } label: {
-                                Label("OneDrive-Personal", systemImage: "icloud")
-                                    .font(.caption)
+                                Label("OneDrive-Personal", systemImage: "icloud").font(.caption)
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
                         }
-                        Button {
-                            pickAndAttachFinderItems()
-                        } label: {
-                            Label("Chọn từ Finder", systemImage: "plus")
-                                .font(.caption)
+                        Button { pickAndAttachFinderItems() } label: {
+                            Label("Chọn từ Finder", systemImage: "plus").font(.caption)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(accent)
@@ -403,9 +402,7 @@ struct ProjectHubView: View {
                     if projectShortcuts.isEmpty {
                         HairlineSurface(cornerRadius: 10, padding: 20) {
                             HStack(spacing: 12) {
-                                Image(systemName: "folder.badge.plus")
-                                    .font(.title3)
-                                    .foregroundStyle(.tertiary)
+                                Image(systemName: "folder.badge.plus").font(.title3).foregroundStyle(.tertiary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Kéo-thả bất kỳ thư mục hoặc file nào từ Finder vào cửa sổ này")
                                         .font(.system(size: 13, weight: .medium))
@@ -422,7 +419,27 @@ struct ProjectHubView: View {
                         HairlineSurface(cornerRadius: 10) {
                             VStack(spacing: 0) {
                                 ForEach(Array(projectShortcuts.enumerated()), id: \.element.id) { idx, sc in
-                                    finderShortcutRow(sc)
+                                    FinderShortcutRowView(
+                                        shortcut: sc,
+                                        cached: store.systemCache.info(for: sc),
+                                        accent: accent,
+                                        onOpen: { store.openShortcut(sc) },
+                                        onReveal: { store.revealShortcut(sc) },
+                                        onTerminal: { store.openTerminalForShortcut(sc) },
+                                        onCopyPath: {
+                                            let path = store.systemCache.info(for: sc).resolvedPath
+                                            MacOSBridge.copyToClipboard(path)
+                                            store.showToast("Đã copy đường dẫn: \(sc.label)")
+                                        },
+                                        onToggleAutoLaunch: {
+                                            var copy = sc
+                                            copy.autoLaunch.toggle()
+                                            store.saveFinderShortcut(copy)
+                                        },
+                                        onRelocate: { store.relocateShortcut(sc) },
+                                        onEdit: { editingShortcut = sc },
+                                        onDelete: { store.deleteFinderShortcut(sc) }
+                                    )
                                     if idx < projectShortcuts.count - 1 {
                                         Divider().padding(.leading, 46)
                                     }
@@ -433,43 +450,46 @@ struct ProjectHubView: View {
                 }
 
                 // Balanced Lower 2-Column Cockpit
+                let today = Calendar.current.startOfDay(for: Date())
+                let activeTasks = projectTasks
+                    .filter { $0.status != .done || sessionCompletedIds.contains($0.id) }
+                    .sorted { lhs, rhs in
+                        let lo = lhs.isOverdue(relativeTo: today)
+                        let ro = rhs.isOverdue(relativeTo: today)
+                        if lo != ro { return lo }
+                        if lhs.priority.sortRank != rhs.priority.sortRank { return lhs.priority.sortRank > rhs.priority.sortRank }
+                        return (lhs.dueDate ?? .distantFuture) < (rhs.dueDate ?? .distantFuture)
+                    }
+                let archivedDoneTasks = projectTasks
+                    .filter { $0.status == .done && !sessionCompletedIds.contains($0.id) }
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                let sessionDoneCount = sessionCompletedIds.filter { store.task(for: $0)?.status == .done }.count
+
                 HStack(alignment: .top, spacing: 26) {
-                    // Left: Inline Quick-Add + Active Tasks + Milestones
                     VStack(alignment: .leading, spacing: 24) {
                         CleanSection("Công việc đang mở", count: projectTasks.filter { $0.status != .done }.count) {
-                            Button("Mở bảng Kanban →") {
-                                withAnimation(.easeOut(duration: 0.16)) { selectedTab = .tasks }
+                            HStack(spacing: 10) {
+                                if sessionDoneCount > 0 {
+                                    Button("Ẩn vừa xong (\(sessionDoneCount))") {
+                                        withAnimation(AppleMotion.snappy) {
+                                            sessionCompletedIds.removeAll()
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(UIStyle.success)
+                                }
+                                Button("Mở bảng Kanban →") {
+                                    selectedTab = .tasks
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(accent)
                             }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .foregroundStyle(accent)
                         } content: {
                             HairlineSurface(cornerRadius: 10) {
                                 VStack(spacing: 0) {
-                                    // Inline Quick-Add Bar (Things 3 / Linear zero-friction)
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "plus.circle")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(accent)
-                                        TextField("Thêm công việc nhanh, nhấn Enter để tạo...", text: $quickTaskTitle)
-                                            .textFieldStyle(.plain)
-                                            .font(.system(size: 13))
-                                            .onSubmit { submitQuickTask() }
-                                        if !quickTaskTitle.isEmpty {
-                                            KeyCap(text: "⏎")
-                                        }
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(UIStyle.subtleFill)
-
-                                    let activeTasks = projectTasks
-                                        .filter { $0.status != .done }
-                                        .sorted { lhs, rhs in
-                                            if lhs.isOverdue != rhs.isOverdue { return lhs.isOverdue }
-                                            if lhs.priority.sortRank != rhs.priority.sortRank { return lhs.priority.sortRank > rhs.priority.sortRank }
-                                            return (lhs.dueDate ?? .distantFuture) < (rhs.dueDate ?? .distantFuture)
-                                        }
+                                    SmartQuickTaskInput(store: store, fixedProjectId: project.id)
 
                                     if activeTasks.isEmpty {
                                         Divider()
@@ -481,9 +501,92 @@ struct ProjectHubView: View {
                                         }
                                         .padding(14)
                                     } else {
-                                        ForEach(activeTasks.prefix(8)) { task in
+                                        ForEach(activeTasks.prefix(10)) { task in
+                                            let subs = store.subtasks(for: task.id)
+                                            let isTimed = store.activeTimer?.taskId == task.id
                                             Divider().padding(.leading, 38)
-                                            cockpitTaskRow(task)
+                                            CockpitTaskRowView(
+                                                task: task,
+                                                isOverdue: task.isOverdue(relativeTo: today),
+                                                isJustCompleted: sessionCompletedIds.contains(task.id) && task.status == .done,
+                                                subtasksCompleted: subs.filter(\.isCompleted).count,
+                                                subtasksTotal: subs.count,
+                                                isTimerActive: isTimed,
+                                                onToggleDone: {
+                                                    let next = store.toggleTaskCompletion(task)
+                                                    if next == .done {
+                                                        sessionCompletedIds.insert(task.id)
+                                                    } else {
+                                                        sessionCompletedIds.remove(task.id)
+                                                    }
+                                                },
+                                                onChangePriority: { store.updateTaskPriority(task, to: $0) },
+                                                onChangeDueDate: { store.updateTaskDueDate(task, to: $0) },
+                                                onToggleTimer: {
+                                                    if isTimed { store.stopAndLogTimer() } else { store.startTimer(for: task) }
+                                                },
+                                                onPushCalendar: { Task { await store.pushTaskDeadlineToCalendar(task) } },
+                                                onEdit: { editingTask = task }
+                                            )
+                                        }
+                                    }
+
+                                    if !archivedDoneTasks.isEmpty {
+                                        Divider()
+                                        Button {
+                                            withAnimation(AppleMotion.snappy) {
+                                                isCockpitCompletedExpanded.toggle()
+                                            }
+                                        } label: {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: isCockpitCompletedExpanded ? "chevron.down" : "chevron.right")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .frame(width: 12)
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(UIStyle.success)
+                                                Text("Đã hoàn thành (\(archivedDoneTasks.count))")
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(.secondary)
+                                                Spacer()
+                                            }
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(UIStyle.subtleFill)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if isCockpitCompletedExpanded {
+                                            ForEach(archivedDoneTasks.prefix(10)) { task in
+                                                let subs = store.subtasks(for: task.id)
+                                                let isTimed = store.activeTimer?.taskId == task.id
+                                                Divider().padding(.leading, 38)
+                                                CockpitTaskRowView(
+                                                    task: task,
+                                                    isOverdue: false,
+                                                    isJustCompleted: false,
+                                                    subtasksCompleted: subs.filter(\.isCompleted).count,
+                                                    subtasksTotal: subs.count,
+                                                    isTimerActive: isTimed,
+                                                    onToggleDone: {
+                                                        let next = store.toggleTaskCompletion(task)
+                                                        if next == .done {
+                                                            sessionCompletedIds.insert(task.id)
+                                                        } else {
+                                                            sessionCompletedIds.remove(task.id)
+                                                        }
+                                                    },
+                                                    onChangePriority: { store.updateTaskPriority(task, to: $0) },
+                                                    onChangeDueDate: { store.updateTaskDueDate(task, to: $0) },
+                                                    onToggleTimer: {
+                                                        if isTimed { store.stopAndLogTimer() } else { store.startTimer(for: task) }
+                                                    },
+                                                    onPushCalendar: { Task { await store.pushTaskDeadlineToCalendar(task) } },
+                                                    onEdit: { editingTask = task }
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -491,35 +594,29 @@ struct ProjectHubView: View {
                         }
 
                         CleanSection("Mốc quan trọng", count: projectMilestones.count) {
-                            Button {
-                                isAddingMilestone = true
-                            } label: {
-                                Label("Thêm mốc", systemImage: "plus")
-                                    .font(.caption)
+                            Button { isAddingMilestone = true } label: {
+                                Label("Chi tiết", systemImage: "plus").font(.caption)
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
                         } content: {
-                            if projectMilestones.isEmpty {
-                                Text("Chưa có mốc quan trọng nào.")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            } else {
-                                HairlineSurface(cornerRadius: 10) {
-                                    VStack(spacing: 0) {
-                                        ForEach(Array(projectMilestones.enumerated()), id: \.element.id) { idx, ms in
-                                            HStack(spacing: 10) {
-                                                Button {
-                                                    withAnimation(.easeOut(duration: 0.15)) {
-                                                        store.toggleMilestone(ms)
-                                                    }
-                                                } label: {
-                                                    Image(systemName: ms.isCompleted ? "checkmark.circle.fill" : "circle")
-                                                        .font(.system(size: 14))
-                                                        .foregroundStyle(ms.isCompleted ? Color(hex: "#1F8A65") : .secondary)
-                                                }
-                                                .buttonStyle(.plain)
+                            HairlineSurface(cornerRadius: 10) {
+                                VStack(spacing: 0) {
+                                    InlineQuickMilestoneBar(store: store, projectId: project.id, accent: accent)
 
+                                    ForEach(projectMilestones) { ms in
+                                        Divider().padding(.leading, 38)
+                                        HStack(spacing: 10) {
+                                            Button {
+                                                store.toggleMilestone(ms)
+                                            } label: {
+                                                Image(systemName: ms.isCompleted ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 14))
+                                                    .foregroundStyle(ms.isCompleted ? Color(hex: "#1F8A65") : .secondary)
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button { editingMilestone = ms } label: {
                                                 VStack(alignment: .leading, spacing: 1) {
                                                     Text(ms.title)
                                                         .font(.system(size: 13, weight: .medium))
@@ -532,26 +629,53 @@ struct ProjectHubView: View {
                                                             .lineLimit(1)
                                                     }
                                                 }
-                                                Spacer()
-                                                Text(UIStyle.compactDate(ms.dueDate))
-                                                    .font(.system(size: 11.5).monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                                Button {
-                                                    store.deleteMilestone(ms)
-                                                } label: {
-                                                    Image(systemName: "xmark")
-                                                        .font(.system(size: 10))
-                                                        .foregroundStyle(.tertiary)
-                                                }
-                                                .buttonStyle(.plain)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .contentShape(Rectangle())
                                             }
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 9)
+                                            .buttonStyle(.plain)
 
-                                            if idx < projectMilestones.count - 1 {
-                                                Divider().padding(.leading, 38)
+                                            InlineDueDateButton(
+                                                dueDate: ms.dueDate,
+                                                isOverdue: !ms.isCompleted && ms.dueDate < Calendar.current.startOfDay(for: Date()),
+                                                onChange: { newDate in
+                                                    guard let newDate else { return }
+                                                    var copy = ms
+                                                    copy.dueDate = newDate
+                                                    store.saveMilestone(copy)
+                                                }
+                                            )
+
+                                            StyledMenu(alignment: .trailing, entries: {
+                                                [
+                                                    .item(title: "Google Calendar", systemImage: "calendar") {
+                                                        Task { await store.pushMilestoneToCalendar(ms, target: .googleCalendar) }
+                                                    },
+                                                    .item(title: "Apple Calendar (macOS)", systemImage: "calendar") {
+                                                        Task { await store.pushMilestoneToCalendar(ms, target: .appleCalendar) }
+                                                    },
+                                                    .item(title: "Lịch nội bộ", systemImage: "calendar.badge.plus") {
+                                                        Task { await store.pushMilestoneToCalendar(ms, target: .local) }
+                                                    }
+                                                ]
+                                            }) {
+                                                Image(systemName: ms.calendarEventId != nil ? "calendar.badge.checkmark" : "calendar.badge.plus")
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(ms.calendarEventId != nil ? Color(hex: "#1F8A65") : .secondary)
+                                                    .frame(width: 20, height: 20)
                                             }
+                                            .fixedSize()
+                                            .help("Đẩy mốc lên lịch")
+
+                                            Button { store.deleteMilestone(ms) } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Xóa mốc")
                                         }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
                                     }
                                 }
                             }
@@ -559,33 +683,26 @@ struct ProjectHubView: View {
                     }
                     .frame(maxWidth: .infinity)
 
-                    // Right Rail: Auto-saving Brief Notes + Cloud Links + Project Events
+                    // Right Rail
                     VStack(alignment: .leading, spacing: 24) {
-                        CleanSection("Ghi chú & Brief") {
-                            if !notesSaveState.isEmpty {
-                                Text(notesSaveState)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        } content: {
-                            HairlineSurface(cornerRadius: 10, padding: 10) {
-                                TextEditor(text: $notesDraft)
-                                    .font(.system(size: 13))
-                                    .lineSpacing(3)
-                                    .frame(minHeight: 190)
-                                    .scrollContentBackground(.hidden)
-                                    .onChange(of: notesDraft) { _, newValue in
-                                        scheduleAutoSaveNotes(newValue)
-                                    }
-                            }
-                        }
+                        ProjectNotesCardView(store: store, project: project, accent: accent)
 
                         CleanSection("Tài liệu Cloud", count: projectCloudLinks.count) {
                             HStack(spacing: 8) {
+                                Button("Dán URL") {
+                                    if let raw = MacOSBridge.clipboardString(), SmartURLClassifier.classify(raw) != nil {
+                                        _ = store.attachSmartItems(urls: [], rawTextStrings: [raw], to: project.id)
+                                    } else {
+                                        isAddingCloudLink = true
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(accent)
                                 Button("OneDrive") { remoteBrowserProvider = .oneDrive }
                                     .buttonStyle(.plain)
                                     .font(.caption)
-                                    .foregroundStyle(accent)
+                                    .foregroundStyle(.secondary)
                                 Button("+ URL") { isAddingCloudLink = true }
                                     .buttonStyle(.plain)
                                     .font(.caption)
@@ -599,31 +716,26 @@ struct ProjectHubView: View {
                             } else {
                                 HairlineSurface(cornerRadius: 10) {
                                     VStack(spacing: 0) {
-                                        ForEach(Array(projectCloudLinks.prefix(5).enumerated()), id: \.element.id) { idx, link in
+                                        let visible = Array(projectCloudLinks.prefix(5))
+                                        ForEach(Array(visible.enumerated()), id: \.element.id) { idx, link in
                                             HStack(spacing: 9) {
                                                 Image(systemName: link.provider.systemImage)
                                                     .font(.system(size: 13))
                                                     .foregroundStyle(.secondary)
                                                     .frame(width: 18)
                                                 VStack(alignment: .leading, spacing: 1) {
-                                                    Text(link.title)
-                                                        .font(.system(size: 12.5, weight: .medium))
-                                                        .lineLimit(1)
-                                                    Text(link.provider.displayName)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.tertiary)
+                                                    Text(link.title).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                                                    Text(link.provider.displayName).font(.caption2).foregroundStyle(.tertiary)
                                                 }
                                                 Spacer()
-                                                Image(systemName: "arrow.up.right")
-                                                    .font(.system(size: 10))
-                                                    .foregroundStyle(.tertiary)
+                                                Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(.tertiary)
                                             }
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
                                             .contentShape(Rectangle())
                                             .onTapGesture { store.openCloudLink(link) }
 
-                                            if idx < min(projectCloudLinks.count, 5) - 1 {
+                                            if idx < visible.count - 1 {
                                                 Divider().padding(.leading, 38)
                                             }
                                         }
@@ -636,15 +748,12 @@ struct ProjectHubView: View {
                             CleanSection("Lịch họp dự án", count: projectEvents.count) {
                                 HairlineSurface(cornerRadius: 10) {
                                     VStack(spacing: 0) {
-                                        ForEach(Array(projectEvents.prefix(4).enumerated()), id: \.element.id) { idx, ev in
+                                        let visible = Array(projectEvents.prefix(4))
+                                        ForEach(Array(visible.enumerated()), id: \.element.id) { idx, ev in
                                             HStack(spacing: 10) {
-                                                RoundedRectangle(cornerRadius: 2)
-                                                    .fill(accent)
-                                                    .frame(width: 3, height: 26)
+                                                RoundedRectangle(cornerRadius: 2).fill(accent).frame(width: 3, height: 26)
                                                 VStack(alignment: .leading, spacing: 1) {
-                                                    Text(ev.title)
-                                                        .font(.system(size: 12.5, weight: .medium))
-                                                        .lineLimit(1)
+                                                    Text(ev.title).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                                                     Text("\(UIStyle.dateTime(ev.startDate)) · \(ev.source.displayName)")
                                                         .font(.caption2)
                                                         .foregroundStyle(.secondary)
@@ -653,7 +762,7 @@ struct ProjectHubView: View {
                                             }
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
-                                            if idx < min(projectEvents.count, 4) - 1 {
+                                            if idx < visible.count - 1 {
                                                 Divider().padding(.leading, 25)
                                             }
                                         }
@@ -666,334 +775,86 @@ struct ProjectHubView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.vertical, 22)
+            .padding(.vertical, 20)
             .frame(maxWidth: 1320, alignment: .leading)
         }
     }
 
-    // MARK: - App Launcher Tactile Tile
-
-    private func appLauncherTile(_ launcher: AppLauncher) -> some View {
-        let isHovered = hoveredLauncherId == launcher.id
-        return HStack(spacing: 10) {
-            Button {
-                store.triggerLauncher(launcher)
-            } label: {
-                HStack(spacing: 10) {
-                    if launcher.kind == .macApp && FileManager.default.fileExists(atPath: launcher.appPath) {
-                        NativeFileIcon(path: launcher.appPath, size: 28)
-                    } else {
-                        Image(systemName: launcher.kind == .webURL ? "globe" : "terminal.fill")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(UIStyle.subtleFill, in: RoundedRectangle(cornerRadius: 6))
-                    }
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(launcher.label)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if let target = launcher.targetPath, !target.isEmpty {
-                            Text("→ \(URL(fileURLWithPath: target).lastPathComponent)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            Text(launcher.kind.displayName)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            HStack(spacing: 4) {
-                if isHovered {
-                    Button {
-                        editingLauncher = launcher
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Chỉnh sửa nút")
-                }
-
-                Button {
-                    var copy = launcher
-                    copy.autoLaunch.toggle()
-                    store.saveAppLauncher(copy)
-                } label: {
-                    Image(systemName: launcher.autoLaunch ? "bolt.fill" : "bolt")
-                        .font(.system(size: 11))
-                        .foregroundStyle(launcher.autoLaunch ? Color(hex: "#C97A18") : .secondary.opacity(isHovered ? 0.7 : 0.25))
-                }
-                .buttonStyle(.plain)
-                .help(launcher.autoLaunch ? "Đang nằm trong Bộ công cụ tự mở" : "Thêm vào nút Mở bộ công cụ")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHovered ? UIStyle.elevatedBg : UIStyle.surfaceBg)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isHovered ? UIStyle.strongHairline : UIStyle.hairline, lineWidth: 1)
-        )
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hoveredLauncherId = hovering ? launcher.id : nil
-            }
-        }
-        .contextMenu {
-            Button("Khởi chạy ngay") { store.triggerLauncher(launcher) }
-            Button("Chỉnh sửa...") { editingLauncher = launcher }
-            Divider()
-            Button("Xóa", role: .destructive) { store.deleteAppLauncher(launcher) }
-        }
-    }
-
-    // MARK: - Finder Shortlink Clean Row (Hover-Revealed Precision Controls)
-
-    private func finderShortcutRow(_ shortcut: FinderShortcut) -> some View {
-        let resolved = MacOSBridge.resolveShortcut(shortcut)
-        let isHovered = hoveredShortcutId == shortcut.id
-        let metaBadge = resolved.exists ? UIStyle.fileMetadataBadge(path: resolved.url.path, isDirectory: resolved.isDirectory) : nil
-
-        return HStack(spacing: 11) {
-            NativeFileIcon(path: resolved.url.path, size: 24)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(shortcut.label)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(resolved.exists ? .primary : Color(hex: "#D13B3B"))
-                        .lineLimit(1)
-
-                    if shortcut.kind == .oneDriveLocal {
-                        Text("OneDrive")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color(hex: "#2F66D0"))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color(hex: "#2F66D0").opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
-                    }
-
-                    if let metaBadge {
-                        Text(metaBadge)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                Text(UIStyle.prettyPath(resolved.url.path))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer()
-
-            if !resolved.exists {
-                Button("Chọn lại vị trí...") {
-                    store.relocateShortcut(shortcut)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#D13B3B"))
-                .controlSize(.mini)
-            } else if isHovered {
-                HStack(spacing: 6) {
-                    Button {
-                        store.openShortcut(shortcut)
-                    } label: {
-                        Text("Mở")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(accent)
-                    .controlSize(.mini)
-
-                    Button {
-                        store.revealShortcut(shortcut)
-                    } label: {
-                        Image(systemName: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Hiện trong Finder")
-
-                    Button {
-                        store.openTerminalForShortcut(shortcut)
-                    } label: {
-                        Image(systemName: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Mở Terminal tại thư mục này")
-
-                    Button {
-                        MacOSBridge.copyToClipboard(resolved.url.path)
-                        store.showToast("Đã copy đường dẫn: \(shortcut.label)")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help("Copy đường dẫn")
-
-                    Button {
-                        var copy = shortcut
-                        copy.autoLaunch.toggle()
-                        store.saveFinderShortcut(copy)
-                    } label: {
-                        Image(systemName: shortcut.autoLaunch ? "bolt.fill" : "bolt")
-                            .foregroundStyle(shortcut.autoLaunch ? Color(hex: "#C97A18") : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Tự mở cùng Bộ công cụ")
-
-                    Button {
-                        store.deleteFinderShortcut(shortcut)
-                    } label: {
-                        Image(systemName: "trash")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Gỡ shortlink")
-                }
-                .transition(.opacity)
-            } else {
-                HStack(spacing: 8) {
-                    if shortcut.autoLaunch {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Color(hex: "#C97A18"))
-                    }
-                    Circle()
-                        .fill(Color(hex: "#1F8A65"))
-                        .frame(width: 6, height: 6)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(isHovered ? UIStyle.hoverFill : Color.clear)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hoveredShortcutId = hovering ? shortcut.id : nil
-            }
-        }
-        .onTapGesture {
-            if resolved.exists { store.openShortcut(shortcut) }
-        }
-    }
-
-    // MARK: - Cockpit Task Row
-
-    private func cockpitTaskRow(_ task: TaskItem) -> some View {
-        let isHovered = hoveredTaskId == task.id
-        return HStack(spacing: 10) {
-            Button {
-                let next: TaskStatus = task.status == .todo ? .inProgress : .done
-                withAnimation(.easeOut(duration: 0.15)) {
-                    store.updateTaskStatus(task, to: next)
-                }
-            } label: {
-                Image(systemName: task.status == .inProgress ? "circle.inset.filled" : "circle")
-                    .font(.system(size: 14))
-                    .foregroundStyle(UIStyle.color(for: task.status))
-            }
-            .buttonStyle(.plain)
-            .help(task.status == .todo ? "Bắt đầu làm" : "Hoàn thành")
-
-            PriorityIndicator(level: task.priority)
-
-            Text(task.title)
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-
-            Spacer()
-
-            if isHovered {
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await store.pushTaskDeadlineToCalendar(task) }
-                    } label: {
-                        Image(systemName: task.calendarEventId != nil ? "calendar.badge.checkmark" : "calendar.badge.plus")
-                            .font(.system(size: 12))
-                            .foregroundStyle(task.calendarEventId != nil ? Color(hex: "#1F8A65") : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Đẩy hạn chót lên Google Calendar")
-
-                    Button {
-                        editingTask = task
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .transition(.opacity)
-            }
-
-            if let due = task.dueDate {
-                Text(UIStyle.compactDate(due))
-                    .font(.system(size: 11.5, weight: task.isOverdue ? .semibold : .regular).monospacedDigit())
-                    .foregroundStyle(task.isOverdue ? Color(hex: "#D13B3B") : .secondary)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(isHovered ? UIStyle.hoverFill : Color.clear)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hoveredTaskId = hovering ? task.id : nil
-            }
-        }
-        .onTapGesture(count: 2) { editingTask = task }
-    }
-
-    // MARK: - 2. Linear-Style Tasks View (Kanban + List)
+    // MARK: - 2. Tasks View (Linear Kanban + List)
 
     private var tasksView: some View {
-        VStack(spacing: 0) {
+        let tasks = filteredTasks
+        let projectSessionDone = sessionCompletedIds.filter { id in
+            projectTasks.first(where: { $0.id == id })?.status == .done
+        }.count
+
+        return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 HStack(spacing: 2) {
-                    viewSwitchPill("Kanban", icon: "rectangle.split.3x1", active: taskViewMode == 0) { taskViewMode = 0 }
-                    viewSwitchPill("Danh sách", icon: "list.bullet", active: taskViewMode == 1) { taskViewMode = 1 }
+                    viewSwitchPill("Kanban", icon: "rectangle.split.3x1", active: taskViewMode == 0) {
+                        taskViewMode = 0
+                    }
+                    viewSwitchPill("Danh sách", icon: "list.bullet", active: taskViewMode == 1) {
+                        taskViewMode = 1
+                    }
                 }
                 .padding(3)
-                .background(UIStyle.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(theme.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.tertiary)
                     TextField("Lọc công việc theo tiêu đề hoặc thẻ...", text: $taskSearchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(UIStyle.surfaceBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(UIStyle.hairline))
-                .frame(maxWidth: 300)
+                .background(theme.surfaceBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(theme.hairline))
+                .frame(maxWidth: 250)
+
+                Picker("Ưu tiên", selection: $taskPriorityFilter) {
+                    Text("Mọi ưu tiên").tag(PriorityLevel?.none)
+                    ForEach(PriorityLevel.allCases) { pr in
+                        Text(pr.displayName).tag(PriorityLevel?.some(pr))
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+
+                Picker("Sắp xếp", selection: $taskSortMode) {
+                    Text("Mặc định").tag(0)
+                    Text("Hạn chót").tag(1)
+                    Text("Ưu tiên").tag(2)
+                }
+                .labelsHidden()
+                .frame(width: 105)
+
+                Toggle("Ẩn đã xong", isOn: $taskHideDone)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .onChange(of: taskHideDone) { _, hide in
+                        if hide {
+                            sessionCompletedIds.removeAll()
+                        }
+                    }
 
                 Spacer()
 
-                Text("\(filteredTasks.count) công việc")
+                if taskHideDone && projectSessionDone > 0 {
+                    Button {
+                        withAnimation(AppleMotion.snappy) {
+                            sessionCompletedIds.removeAll()
+                        }
+                    } label: {
+                        Label("Ẩn vừa xong (\(projectSessionDone))", systemImage: "eye.slash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Text("\(tasks.count) công việc")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -1003,9 +864,9 @@ struct ProjectHubView: View {
             Divider()
 
             if taskViewMode == 0 {
-                kanbanBoard
+                kanbanBoard(tasks: tasks)
             } else {
-                taskListView
+                taskListView(tasks: tasks)
             }
         }
     }
@@ -1016,44 +877,69 @@ struct ProjectHubView: View {
                 .font(.system(size: 12, weight: active ? .semibold : .medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(active ? UIStyle.elevatedBg : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .foregroundStyle(active ? .primary : .secondary)
+                .background(active ? theme.elevatedBg : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .foregroundStyle(active ? accent : .secondary)
         }
         .buttonStyle(.plain)
     }
 
     private var filteredTasks: [TaskItem] {
         let q = taskSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return projectTasks }
-        return projectTasks.filter {
-            $0.title.lowercased().contains(q)
-                || $0.tags.lowercased().contains(q)
-                || $0.details.lowercased().contains(q)
+        let base = projectTasks.filter { task in
+            if taskHideDone && task.status == .done && !sessionCompletedIds.contains(task.id) { return false }
+            if let pf = taskPriorityFilter, task.priority != pf { return false }
+            if !q.isEmpty {
+                let match = task.title.lowercased().contains(q)
+                    || task.tags.lowercased().contains(q)
+                    || task.details.lowercased().contains(q)
+                if !match { return false }
+            }
+            return true
+        }
+        switch taskSortMode {
+        case 1:
+            return base.sorted { ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture) }
+        case 2:
+            return base.sorted {
+                if $0.priority.sortRank != $1.priority.sortRank { return $0.priority.sortRank > $1.priority.sortRank }
+                return ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture)
+            }
+        default:
+            return base
         }
     }
 
-    private var kanbanBoard: some View {
-        ScrollView(.horizontal) {
+    private func kanbanBoard(tasks: [TaskItem]) -> some View {
+        let grouped = Dictionary(grouping: tasks, by: \.status)
+        let today = Calendar.current.startOfDay(for: Date())
+        return ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 14) {
                 ForEach(TaskStatus.allCases) { columnStatus in
-                    let colTasks = filteredTasks.filter { $0.status == columnStatus }
+                    let colTasks = grouped[columnStatus] ?? []
                     let isTargeted = dropTargetedColumn == columnStatus
+                    let colColor = columnStatus == .inProgress ? accent : theme.color(for: columnStatus)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        // Clean Linear Column Header
                         HStack(spacing: 7) {
                             Circle()
-                                .fill(UIStyle.color(for: columnStatus))
-                                .frame(width: 7, height: 7)
+                                .fill(colColor)
+                                .frame(width: 7.5, height: 7.5)
                             Text(columnStatus.displayName)
                                 .font(.system(size: 13, weight: .semibold))
                             Text("\(colTasks.count)")
-                                .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(colColor == .secondary ? .secondary : colColor)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (colColor == .secondary ? Color.primary : colColor).opacity(0.10),
+                                    in: Capsule()
+                                )
                             Spacer()
                             Button {
-                                kanbanQuickAddColumn = (kanbanQuickAddColumn == columnStatus) ? nil : columnStatus
-                                kanbanQuickAddText = ""
+                                withAnimation(AppleMotion.snappy) {
+                                    kanbanQuickAddColumn = (kanbanQuickAddColumn == columnStatus) ? nil : columnStatus
+                                }
                             } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 11, weight: .semibold))
@@ -1064,29 +950,45 @@ struct ProjectHubView: View {
                         }
                         .padding(.horizontal, 4)
 
-                        // Per-column inline creator
                         if kanbanQuickAddColumn == columnStatus {
-                            TextField("Tiêu đề việc mới (Enter)...", text: $kanbanQuickAddText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5))
-                                .padding(10)
-                                .background(UIStyle.elevatedBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(accent, lineWidth: 1.25))
-                                .onSubmit {
-                                    let trimmed = kanbanQuickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmed.isEmpty {
-                                        store.saveTask(TaskItem(projectId: project.id, title: trimmed, status: columnStatus))
-                                    }
-                                    kanbanQuickAddText = ""
-                                    kanbanQuickAddColumn = nil
+                            // Owns its own text state so typing never re-renders the whole board.
+                            KanbanQuickAddField(accent: accent) { title in
+                                if let title {
+                                    store.createQuickTask(rawInput: title, projectId: project.id, defaultStatus: columnStatus)
                                 }
+                                kanbanQuickAddColumn = nil
+                            }
                         }
 
                         ScrollView {
                             LazyVStack(spacing: 8) {
                                 ForEach(colTasks) { task in
-                                    kanbanCard(task)
-                                        .draggable(task.id.uuidString)
+                                    let subs = store.subtasks(for: task.id)
+                                    let isTimed = store.activeTimer?.taskId == task.id
+                                    KanbanTaskCardView(
+                                        task: task,
+                                        isOverdue: task.isOverdue(relativeTo: today),
+                                        subtasksCompleted: subs.filter(\.isCompleted).count,
+                                        subtasksTotal: subs.count,
+                                        isTimerActive: isTimed,
+                                        onEdit: { editingTask = task },
+                                        onChangePriority: { store.updateTaskPriority(task, to: $0) },
+                                        onChangeDueDate: { store.updateTaskDueDate(task, to: $0) },
+                                        onToggleTimer: {
+                                            if isTimed { store.stopAndLogTimer() } else { store.startTimer(for: task) }
+                                        },
+                                        onPushCalendar: { Task { await store.pushTaskDeadlineToCalendar(task) } },
+                                        onMoveStatus: { newStatus in
+                                            if newStatus == .done && task.status != .done {
+                                                sessionCompletedIds.insert(task.id)
+                                            } else if newStatus != .done {
+                                                sessionCompletedIds.remove(task.id)
+                                            }
+                                            store.updateTaskStatus(task, to: newStatus)
+                                        },
+                                        onDelete: { store.deleteTask(task) }
+                                    )
+                                    .draggable(task.id.uuidString)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -1097,11 +999,20 @@ struct ProjectHubView: View {
                     .frame(maxHeight: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isTargeted ? accent.opacity(0.06) : UIStyle.subtleFill)
+                            .fill(
+                                isTargeted
+                                    ? accent.opacity(0.10)
+                                    : (colColor == .secondary ? theme.kanbanColumnBg : colColor.opacity(theme.cardTintOpacity * 0.8))
+                            )
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(isTargeted ? accent.opacity(0.55) : UIStyle.hairline, lineWidth: isTargeted ? 1.5 : 0.75)
+                            .stroke(
+                                isTargeted
+                                    ? accent.opacity(0.55)
+                                    : (colColor == .secondary ? theme.hairline : colColor.opacity(theme.vibrancy == .subtle ? 0.12 : 0.20)),
+                                lineWidth: isTargeted ? 1.5 : 0.75
+                            )
                     )
                     .dropDestination(for: String.self) { items, _ in
                         guard let idStr = items.first,
@@ -1109,12 +1020,15 @@ struct ProjectHubView: View {
                               let task = projectTasks.first(where: { $0.id == uuid }) else {
                             return false
                         }
+                        if columnStatus == .done && task.status != .done {
+                            sessionCompletedIds.insert(task.id)
+                        } else if columnStatus != .done {
+                            sessionCompletedIds.remove(task.id)
+                        }
                         store.updateTaskStatus(task, to: columnStatus)
                         return true
                     } isTargeted: { targeted in
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            dropTargetedColumn = targeted ? columnStatus : (dropTargetedColumn == columnStatus ? nil : dropTargetedColumn)
-                        }
+                        dropTargetedColumn = targeted ? columnStatus : (dropTargetedColumn == columnStatus ? nil : dropTargetedColumn)
                     }
                 }
             }
@@ -1122,147 +1036,126 @@ struct ProjectHubView: View {
         }
     }
 
-    private func kanbanCard(_ task: TaskItem) -> some View {
-        let isHovered = hoveredTaskId == task.id
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 6) {
-                Text(task.title)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineSpacing(2)
-                    .lineLimit(3)
-                Spacer(minLength: 4)
-                PriorityIndicator(level: task.priority)
-            }
-
-            if !task.details.isEmpty {
-                Text(task.details)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            if !task.tagList.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(task.tagList.prefix(3), id: \.self) { tag in
-                        Text(tag)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(UIStyle.subtleFill, in: RoundedRectangle(cornerRadius: 4))
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                if let due = task.dueDate {
-                    HStack(spacing: 3) {
-                        Image(systemName: "calendar")
-                            .font(.system(size: 10))
-                        Text(UIStyle.compactDate(due))
-                            .font(.system(size: 11, weight: task.isOverdue ? .semibold : .regular).monospacedDigit())
-                    }
-                    .foregroundStyle(task.isOverdue ? Color(hex: "#D13B3B") : .secondary)
-                }
-                if task.estimatedHours > 0 {
-                    Text(String(format: "%.1f/%.1fh", task.actualHours, task.estimatedHours))
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                Spacer()
-
-                if isHovered {
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await store.pushTaskDeadlineToCalendar(task) }
-                        } label: {
-                            Image(systemName: task.calendarEventId != nil ? "calendar.badge.checkmark" : "calendar.badge.plus")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(task.calendarEventId != nil ? Color(hex: "#1F8A65") : .secondary)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            editingTask = task
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .transition(.opacity)
-                }
-            }
-        }
-        .padding(11)
-        .background(UIStyle.elevatedBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(task.isOverdue ? Color(hex: "#D13B3B").opacity(0.45) : (isHovered ? UIStyle.strongHairline : UIStyle.hairline), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(isHovered ? 0.06 : 0.02), radius: isHovered ? 5 : 2, y: 1)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hoveredTaskId = hovering ? task.id : nil
-            }
-        }
-        .onTapGesture(count: 2) { editingTask = task }
-        .contextMenu {
-            ForEach(TaskStatus.allCases) { st in
-                Button("Chuyển sang: \(st.displayName)") { store.updateTaskStatus(task, to: st) }
-            }
-            Divider()
-            Button("Chỉnh sửa...") { editingTask = task }
-            Button("Đẩy lên Google Calendar") { Task { await store.pushTaskDeadlineToCalendar(task) } }
-            Divider()
-            Button("Xóa công việc", role: .destructive) { store.deleteTask(task) }
-        }
-    }
-
-    private var taskListView: some View {
-        ScrollView {
+    private func taskListView(tasks: [TaskItem]) -> some View {
+        let today = Calendar.current.startOfDay(for: Date())
+        return ScrollView {
             HairlineSurface(cornerRadius: 10) {
-                VStack(spacing: 0) {
-                    ForEach(Array(filteredTasks.enumerated()), id: \.element.id) { idx, task in
-                        HStack(spacing: 12) {
-                            Menu {
-                                ForEach(TaskStatus.allCases) { st in
-                                    Button(st.displayName) { store.updateTaskStatus(task, to: st) }
-                                }
-                            } label: {
-                                Image(systemName: task.status.systemImage)
-                                    .foregroundStyle(UIStyle.color(for: task.status))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .frame(width: 22)
+                LazyVStack(spacing: 0) {
+                    SmartQuickTaskInput(store: store, fixedProjectId: project.id)
 
-                            PriorityIndicator(level: task.priority)
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(task.title).font(.system(size: 13.5, weight: .medium))
-                                if !task.details.isEmpty {
-                                    Text(task.details).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            QuietBadge(text: task.status.displayName, color: UIStyle.color(for: task.status))
-                            Text(UIStyle.compactDate(task.dueDate))
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(task.isOverdue ? Color(hex: "#D13B3B") : .secondary)
-                                .frame(width: 72, alignment: .trailing)
-                            Text(String(format: "%.1f/%.1fh", task.actualHours, task.estimatedHours))
-                                .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 64, alignment: .trailing)
-                            Button("Sửa") { editingTask = task }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        if idx < filteredTasks.count - 1 {
+                    if tasks.isEmpty {
+                        Divider()
+                        Text("Chưa có công việc nào khớp bộ lọc — gõ ở thanh trên để thêm ngay.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .padding(18)
+                    } else {
+                        ForEach(Array(tasks.enumerated()), id: \.element.id) { _, task in
+                            let subs = store.subtasks(for: task.id)
+                            let isTimed = store.activeTimer?.taskId == task.id
+                            let isOverdue = task.isOverdue(relativeTo: today)
+                            let isJustCompleted = sessionCompletedIds.contains(task.id) && task.status == .done
                             Divider().padding(.leading, 44)
+                            HStack(spacing: 10) {
+                                Button {
+                                    let next = store.toggleTaskCompletion(task)
+                                    if next == .done {
+                                        sessionCompletedIds.insert(task.id)
+                                    } else {
+                                        sessionCompletedIds.remove(task.id)
+                                    }
+                                } label: {
+                                    Image(systemName: task.status == .done ? "checkmark.circle.fill" : (task.status == .inProgress ? "circle.inset.filled" : "circle"))
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(UIStyle.color(for: task.status))
+                                }
+                                .buttonStyle(.plain)
+                                .help(task.status == .done ? "Bỏ đánh dấu hoàn thành" : "Đánh dấu hoàn thành")
+
+                                InlinePriorityMenu(level: task.priority) {
+                                    store.updateTaskPriority(task, to: $0)
+                                }
+
+                                Button { editingTask = task } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(task.title)
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .strikethrough(task.status == .done)
+                                                .foregroundStyle(task.status == .done ? .secondary : .primary)
+                                                .lineLimit(1)
+                                            if isJustCompleted {
+                                                Text("Vừa xong")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(UIStyle.success)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(UIStyle.success.opacity(0.12), in: Capsule())
+                                            }
+                                            SubtaskProgressPill(completed: subs.filter(\.isCompleted).count, total: subs.count)
+                                        }
+                                        if !task.details.isEmpty {
+                                            Text(task.details).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    if isTimed { store.stopAndLogTimer() } else { store.startTimer(for: task) }
+                                } label: {
+                                    Image(systemName: isTimed ? "stop.circle.fill" : "play.circle")
+                                        .foregroundStyle(isTimed ? UIStyle.danger : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(isTimed ? "Dừng & lưu giờ" : "Bấm giờ công việc")
+
+                                StyledMenu(alignment: .trailing, entries: {
+                                    TaskStatus.allCases.map { st in
+                                        .item(
+                                            title: st.displayName,
+                                            systemImage: st.systemImage,
+                                            isSelected: st == task.status
+                                        ) {
+                                            if st == .done && task.status != .done {
+                                                sessionCompletedIds.insert(task.id)
+                                            } else if st != .done {
+                                                sessionCompletedIds.remove(task.id)
+                                            }
+                                            store.updateTaskStatus(task, to: st)
+                                        }
+                                    }
+                                }) {
+                                    QuietBadge(
+                                        text: task.status.displayName,
+                                        color: theme.color(for: task.status),
+                                        showChevron: true
+                                    )
+                                }
+                                .fixedSize()
+
+                                InlineDueDateButton(
+                                    dueDate: task.dueDate,
+                                    isOverdue: isOverdue,
+                                    showEmptyPlaceholder: true,
+                                    onChange: { store.updateTaskDueDate(task, to: $0) }
+                                )
+
+                                Text(String(format: "%.1f/%.1fh", task.actualHours, task.estimatedHours))
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 60, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .opacity(task.status == .done ? 0.72 : 1.0)
+                            .background(
+                                isTimed
+                                    ? UIStyle.danger.opacity(0.04)
+                                    : (isJustCompleted ? UIStyle.success.opacity(0.045) : Color.clear)
+                            )
                         }
                     }
                 }
@@ -1271,33 +1164,61 @@ struct ProjectHubView: View {
         }
     }
 
-    // MARK: - 3. Assets Hub (Finder + OneDrive + Google Drive)
+    // MARK: - 3. Assets Hub
+
+    private var shortcutCategories: [String] {
+        Array(Set(projectShortcuts.map(\.category))).sorted()
+    }
+
+    private var filteredShortcuts: [FinderShortcut] {
+        guard let cat = shortcutCategoryFilter else { return projectShortcuts }
+        return projectShortcuts.filter { $0.category == cat }
+    }
+
+    private var brokenProjectShortcuts: Int {
+        projectShortcuts.filter { !store.systemCache.info(for: $0).exists }.count
+    }
 
     private var assetsHubView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 CleanSection("Thư mục & Tệp Finder", count: projectShortcuts.count) {
                     HStack(spacing: 8) {
+                        if brokenProjectShortcuts > 0 {
+                            QuietBadge(text: "\(brokenProjectShortcuts) đường dẫn lỗi", color: Color(hex: "#D13B3B"))
+                        }
+                        Button { isCreatingFolder = true } label: {
+                            Label("Tạo thư mục mới", systemImage: "folder.badge.plus")
+                        }
+                        .controlSize(.small)
                         if let od = store.localOneDriveRoots.first {
                             Button {
                                 let urls = MacOSBridge.pickFilesOrFolders(initialDirectory: od, prompt: "Gắn từ OneDrive")
                                 store.addFinderShortcuts(urls: urls, to: project.id, category: "OneDrive")
                             } label: {
-                                Label("Chọn từ OneDrive-Personal", systemImage: "icloud")
+                                Label("OneDrive-Personal", systemImage: "icloud")
                             }
                             .controlSize(.small)
                         }
-                        Button {
-                            pickAndAttachFinderItems()
-                        } label: {
-                            Label("Chọn từ Finder", systemImage: "folder.badge.plus")
+                        Button { pickAndAttachFinderItems() } label: {
+                            Label("Chọn từ Finder", systemImage: "plus")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(accent)
                         .controlSize(.small)
                     }
                 } content: {
-                    if projectShortcuts.isEmpty {
+                    if shortcutCategories.count > 1 {
+                        HStack(spacing: 6) {
+                            categoryFilterPill("Tất cả", value: nil)
+                            ForEach(shortcutCategories, id: \.self) { cat in
+                                categoryFilterPill(cat, value: cat)
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    if filteredShortcuts.isEmpty {
                         HairlineSurface(cornerRadius: 10, padding: 24) {
                             Text("Kéo-thả bất kỳ file/folder nào từ Finder vào cửa sổ này hoặc bấm nút ở trên.")
                                 .font(.subheadline)
@@ -1307,9 +1228,28 @@ struct ProjectHubView: View {
                     } else {
                         HairlineSurface(cornerRadius: 10) {
                             VStack(spacing: 0) {
-                                ForEach(Array(projectShortcuts.enumerated()), id: \.element.id) { idx, sc in
-                                    finderShortcutRow(sc)
-                                    if idx < projectShortcuts.count - 1 {
+                                ForEach(Array(filteredShortcuts.enumerated()), id: \.element.id) { idx, sc in
+                                    FinderShortcutRowView(
+                                        shortcut: sc,
+                                        cached: store.systemCache.info(for: sc),
+                                        accent: accent,
+                                        onOpen: { store.openShortcut(sc) },
+                                        onReveal: { store.revealShortcut(sc) },
+                                        onTerminal: { store.openTerminalForShortcut(sc) },
+                                        onCopyPath: {
+                                            MacOSBridge.copyToClipboard(store.systemCache.info(for: sc).resolvedPath)
+                                            store.showToast("Đã copy đường dẫn: \(sc.label)")
+                                        },
+                                        onToggleAutoLaunch: {
+                                            var copy = sc
+                                            copy.autoLaunch.toggle()
+                                            store.saveFinderShortcut(copy)
+                                        },
+                                        onRelocate: { store.relocateShortcut(sc) },
+                                        onEdit: { editingShortcut = sc },
+                                        onDelete: { store.deleteFinderShortcut(sc) }
+                                    )
+                                    if idx < filteredShortcuts.count - 1 {
                                         Divider().padding(.leading, 46)
                                     }
                                 }
@@ -1320,6 +1260,17 @@ struct ProjectHubView: View {
 
                 CleanSection("Liên kết Cloud & Web (OneDrive, Google Drive, Notion cũ)", count: projectCloudLinks.count) {
                     HStack(spacing: 8) {
+                        Button {
+                            if let raw = MacOSBridge.clipboardString(), SmartURLClassifier.classify(raw) != nil {
+                                _ = store.attachSmartItems(urls: [], rawTextStrings: [raw], to: project.id)
+                            } else {
+                                isAddingCloudLink = true
+                            }
+                        } label: {
+                            Label("Dán URL", systemImage: "doc.on.clipboard")
+                        }
+                        .controlSize(.small)
+
                         Button { remoteBrowserProvider = .oneDrive } label: {
                             Label("Duyệt OneDrive", systemImage: "icloud")
                         }
@@ -1362,16 +1313,17 @@ struct ProjectHubView: View {
                                                 .truncationMode(.middle)
                                         }
                                         Spacer()
-                                        QuietBadge(text: link.provider.displayName, color: link.provider == .oneDrive ? Color(hex: "#2F66D0") : Color(hex: "#1F8A65"), showDot: false)
+                                        QuietBadge(text: link.provider.displayName, color: link.provider == .oneDrive ? theme.accent : UIStyle.success, showDot: false)
                                         Button("Mở") { store.openCloudLink(link) }
                                             .buttonStyle(.bordered)
                                             .controlSize(.mini)
-                                        Button {
-                                            store.deleteCloudLink(link)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                        Button { editingCloudLink = link } label: {
+                                            Image(systemName: "pencil").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Sửa liên kết")
+                                        Button { store.deleteCloudLink(link) } label: {
+                                            Image(systemName: "trash").font(.caption).foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -1387,12 +1339,12 @@ struct ProjectHubView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.vertical, 22)
+            .padding(.vertical, 20)
             .frame(maxWidth: 1320, alignment: .leading)
         }
     }
 
-    // MARK: - 4. Embedded Project Report Studio
+    // MARK: - 4. Embedded Project Report Studio (Zero-Lag Async PDF!)
 
     private var projectReportView: some View {
         HStack(spacing: 0) {
@@ -1414,8 +1366,8 @@ struct ProjectHubView: View {
                         .frame(height: 110)
                         .padding(6)
                         .scrollContentBackground(.hidden)
-                        .background(UIStyle.elevatedBg, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(UIStyle.hairline))
+                        .background(theme.elevatedBg, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.hairline))
                 }
 
                 VStack(spacing: 8) {
@@ -1440,56 +1392,56 @@ struct ProjectHubView: View {
                         Button {
                             store.exportMarkdownReport(projectId: project.id, extraNote: reportExtraNote)
                         } label: {
-                            Text("Markdown")
-                                .frame(maxWidth: .infinity)
+                            Text("Markdown").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
 
                         Button {
                             store.exportCSVReport(projectId: project.id, extraNote: reportExtraNote)
                         } label: {
-                            Text("CSV Excel")
-                                .frame(maxWidth: .infinity)
+                            Text("CSV Excel").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                     }
+
+                    Button {
+                        let bundle = store.buildReportBundle(projectId: project.id, extraNote: reportExtraNote)
+                        MacOSBridge.copyToClipboard(ReportGenerator.generateWeeklySummary(bundle: bundle))
+                        store.showToast("Đã copy bản Tóm tắt nhanh dự án")
+                    } label: {
+                        Label("Copy Tóm tắt nhanh", systemImage: "text.quote")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 Spacer()
             }
             .padding(20)
             .frame(width: 280)
-            .background(UIStyle.surfaceBg)
+            .background(theme.surfaceBg)
 
             Divider()
 
-            let bundle = store.buildReportBundle(projectId: project.id, extraNote: reportExtraNote)
-            PDFPreviewRepresentable(data: ReportGenerator.generatePDF(bundle: bundle))
+            AsyncPDFPreview(store: store, projectId: project.id, extraNote: reportExtraNote)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     // MARK: - Helpers
 
-    private func submitQuickTask() {
-        let trimmed = quickTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        store.saveTask(TaskItem(projectId: project.id, title: trimmed, status: .todo, priority: .medium))
-        quickTaskTitle = ""
-    }
-
-    private func scheduleAutoSaveNotes(_ newValue: String) {
-        guard newValue != project.notes else { return }
-        notesSaveState = "Đang lưu..."
-        notesDebounceTask?.cancel()
-        notesDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(750))
-            guard !Task.isCancelled else { return }
-            var updated = project
-            updated.notes = newValue
-            try? store.database.saveProject(updated)
-            store.reloadAll()
-            notesSaveState = "Đã lưu"
+    private func categoryFilterPill(_ title: String, value: String?) -> some View {
+        let active = shortcutCategoryFilter == value
+        return Button(title) {
+            withAnimation(AppleMotion.snappy) { shortcutCategoryFilter = value }
         }
+        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(active ? accent.opacity(0.14) : theme.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(active ? accent.opacity(0.45) : theme.hairline, lineWidth: 0.75))
+        .foregroundStyle(active ? accent : .secondary)
+        .buttonStyle(.plain)
     }
 
     private func pickAndAttachFinderItems() {
@@ -1502,8 +1454,9 @@ struct ProjectHubView: View {
         store.addFinderShortcuts(urls: urls, to: project.id)
     }
 
-    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+    private func handleSmartDrop(providers: [NSItemProvider]) -> Bool {
         var accepted = false
+        let projectId = project.id
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 accepted = true
@@ -1516,12 +1469,647 @@ struct ProjectHubView: View {
                     }
                     if let url = resolvedURL {
                         Task { @MainActor in
-                            store.addFinderShortcuts(urls: [url], to: project.id)
+                            _ = store.attachSmartItems(urls: [url], to: projectId)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                    var resolvedURL: URL?
+                    if let data = item as? Data {
+                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let url = item as? URL {
+                        resolvedURL = url
+                    }
+                    if let url = resolvedURL {
+                        Task { @MainActor in
+                            _ = store.attachSmartItems(urls: [url], to: projectId)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let raw: String?
+                    if let str = item as? String {
+                        raw = str
+                    } else if let data = item as? Data {
+                        raw = String(data: data, encoding: .utf8)
+                    } else {
+                        raw = nil
+                    }
+                    if let raw, SmartURLClassifier.classify(raw) != nil {
+                        Task { @MainActor in
+                            _ = store.attachSmartItems(urls: [], rawTextStrings: [raw], to: projectId)
                         }
                     }
                 }
             }
         }
         return accepted
+    }
+}
+
+// MARK: - Isolated Leaf Components (120Hz Zero-Jitter Hover & Zero Main-Thread I/O)
+
+private struct AppLauncherTileView: View {
+    let launcher: AppLauncher
+    let onLaunch: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    let onToggleAutoLaunch: () -> Void
+
+    @State private var isHovered = false
+
+    @Environment(\.appTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onLaunch) {
+                HStack(spacing: 10) {
+                    if launcher.kind == .macApp {
+                        NativeFileIcon(path: launcher.appPath, size: 28)
+                    } else {
+                        Image(systemName: launcher.kind == .webURL ? "globe" : "terminal.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(theme.subtleFill, in: RoundedRectangle(cornerRadius: 6))
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(launcher.label)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let target = launcher.targetPath, !target.isEmpty {
+                            Text("→ \(URL(fileURLWithPath: target).lastPathComponent)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(launcher.kind.displayName)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactileTileButtonStyle())
+
+            HStack(spacing: 5) {
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .help("Chỉnh sửa nút")
+
+                Button(action: onToggleAutoLaunch) {
+                    Image(systemName: launcher.autoLaunch ? "bolt.fill" : "bolt")
+                        .font(.system(size: 11))
+                        .foregroundStyle(launcher.autoLaunch ? Color(hex: "#C97A18") : .secondary.opacity(isHovered ? 0.7 : 0.25))
+                }
+                .buttonStyle(.plain)
+                .help(launcher.autoLaunch ? "Đang nằm trong Bộ công cụ tự mở" : "Thêm vào nút Mở bộ công cụ")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? theme.elevatedBg : theme.surfaceBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isHovered ? theme.strongHairline : theme.hairline, lineWidth: 0.75)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .contextMenu {
+            Button("Khởi chạy ngay", action: onLaunch)
+            Button("Chỉnh sửa...", action: onEdit)
+            Divider()
+            Button("Xóa", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+private struct FinderShortcutRowView: View {
+    let shortcut: FinderShortcut
+    let cached: CachedShortcutInfo
+    let accent: Color
+    let onOpen: () -> Void
+    let onReveal: () -> Void
+    let onTerminal: () -> Void
+    let onCopyPath: () -> Void
+    let onToggleAutoLaunch: () -> Void
+    let onRelocate: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 11) {
+            NativeFileIcon(path: cached.resolvedPath, size: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(shortcut.label)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(cached.exists ? .primary : Color(hex: "#D13B3B"))
+                        .lineLimit(1)
+
+                    if shortcut.kind == .oneDriveLocal {
+                        Text("OneDrive")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color(hex: "#2F66D0"))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color(hex: "#2F66D0").opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                    }
+
+                    if let appPath = shortcut.openWithAppPath, !appPath.isEmpty {
+                        let appName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+                        Text("↗ \(appName)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(UIStyle.subtleFill, in: RoundedRectangle(cornerRadius: 4))
+                    }
+
+                    if let metaBadge = cached.metaBadge {
+                        Text(metaBadge)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Text(UIStyle.prettyPath(cached.resolvedPath))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 12)
+
+            // Fixed-width trailing container: bolt stays clickable anytime, extra actions appear cleanly on hover
+            HStack(spacing: 6) {
+                if !cached.exists {
+                    Button("Chọn lại vị trí...", action: onRelocate)
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#D13B3B"))
+                        .controlSize(.mini)
+                } else {
+                    HStack(spacing: 6) {
+                        Button("Mở", action: onOpen)
+                            .buttonStyle(.borderedProminent)
+                            .tint(accent)
+                            .controlSize(.mini)
+
+                        Button(action: onReveal) { Image(systemName: "folder") }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Hiện trong Finder")
+
+                        Button(action: onTerminal) { Image(systemName: "terminal") }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Mở Terminal tại thư mục này")
+
+                        Button(action: onEdit) { Image(systemName: "pencil") }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("Chỉnh sửa shortlink & chọn ứng dụng mở")
+
+                        Button(action: onCopyPath) { Image(systemName: "doc.on.doc") }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("Copy đường dẫn")
+
+                        Button(action: onDelete) { Image(systemName: "trash").foregroundStyle(.secondary) }
+                            .buttonStyle(.plain)
+                            .help("Gỡ shortlink")
+                    }
+                    .opacity(isHovered ? 1 : 0)
+                    .allowsHitTesting(isHovered)
+
+                    Button(action: onToggleAutoLaunch) {
+                        Image(systemName: shortcut.autoLaunch ? "bolt.fill" : "bolt")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(shortcut.autoLaunch ? Color(hex: "#C97A18") : .secondary.opacity(isHovered ? 0.85 : 0.32))
+                    }
+                    .buttonStyle(.plain)
+                    .help(shortcut.autoLaunch ? "Đang nằm trong Bộ công cụ tự mở — bấm để tắt" : "Bấm để tự mở cùng nút Mở bộ công cụ")
+                }
+            }
+            .frame(width: 224, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(isHovered ? UIStyle.hoverFill : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture {
+            if cached.exists { onOpen() }
+        }
+        .contextMenu {
+            Button("Mở", action: onOpen)
+            Button("Hiện trong Finder", action: onReveal)
+            Button("Mở Terminal tại đây", action: onTerminal)
+            Button("Copy đường dẫn", action: onCopyPath)
+            Divider()
+            Button("Chỉnh sửa & Chọn app mở...", action: onEdit)
+            Button("Chọn lại vị trí...", action: onRelocate)
+            Divider()
+            Button("Gỡ shortlink", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+// MARK: - Isolated Cockpit Typing Components (Keystrokes Never Re-Render Parent ProjectHubView!)
+
+private struct KanbanQuickAddField: View {
+    let accent: Color
+    /// Called with the trimmed title on submit (nil when empty).
+    let onFinish: (String?) -> Void
+
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField("Tiêu đề (hỗ trợ @mai !cao #tag), Enter...", text: $text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+            .padding(10)
+            .background(UIStyle.elevatedBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(accent, lineWidth: 1.25))
+            .focused($isFocused)
+            .onAppear { isFocused = true }
+            .onSubmit {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                text = ""
+                onFinish(trimmed.isEmpty ? nil : trimmed)
+            }
+    }
+}
+
+private struct ProjectNotesCardView: View {
+    @Bindable var store: AppStore
+    let project: Project
+    let accent: Color
+
+    @State private var notesDraft = ""
+    @State private var notesProjectId: UUID? = nil
+    @State private var notesSaveState = ""
+    @State private var notesViewMode = 0
+    @State private var notesDebounceTask: Task<Void, Never>?
+
+    var body: some View {
+        CleanSection("Ghi chú & Tài liệu (Markdown)") {
+            HStack(spacing: 8) {
+                if !notesSaveState.isEmpty {
+                    Text(notesSaveState)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                StyledMenu(alignment: .trailing, entries: {
+                    [
+                        .item(title: "Ghi chú cuộc họp", systemImage: "person.2") {
+                            appendNoteTemplate("""
+                            ## Ghi chú họp (\(UIStyle.shortDate(Date())))
+                            - **Thành phần:**
+                            - **Nội dung chính:**
+                            - **Việc cần làm tiếp:**
+                            - [ ] 
+                            """)
+                        },
+                        .item(title: "Tóm tắt tiến độ tuần", systemImage: "chart.bar.doc.horizontal") {
+                            appendNoteTemplate("""
+                            ## Tiến độ tuần (\(UIStyle.shortDate(Date())))
+                            - **Đã hoàn thành:**
+                            - **Đang vướng mắc:**
+                            - **Ưu tiên tuần tới:**
+                            """)
+                        },
+                        .item(title: "Brief / Quyết định", systemImage: "doc.text") {
+                            appendNoteTemplate("""
+                            ## Quyết định dự án
+                            > Bối cảnh và lý do lựa chọn phương án.
+                            - Phương án chốt:
+                            """)
+                        }
+                    ]
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "text.badge.plus")
+                            .font(.system(size: 11))
+                        Text("Mẫu")
+                            .font(.caption.weight(.medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(UIStyle.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .fixedSize()
+
+                Picker("Chế độ ghi chú", selection: $notesViewMode) {
+                    Text("Soạn").tag(0)
+                    Text("Xem").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+                .frame(width: 96)
+            }
+        } content: {
+            HairlineSurface(cornerRadius: 10, padding: 10) {
+                if notesViewMode == 0 {
+                    TextEditor(text: $notesDraft)
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
+                        .frame(minHeight: 200)
+                        .scrollContentBackground(.hidden)
+                        .onChange(of: notesDraft) { _, newValue in
+                            scheduleAutoSaveNotes(newValue)
+                        }
+                } else {
+                    ScrollView {
+                        MarkdownNotesPreview(markdown: notesDraft, accent: accent)
+                            .padding(4)
+                    }
+                    .frame(minHeight: 200, maxHeight: 320)
+                }
+            }
+        }
+        .onAppear {
+            notesProjectId = project.id
+            notesDraft = project.notes
+            notesSaveState = ""
+        }
+        .onDisappear {
+            flushPendingNotes()
+        }
+        .onChange(of: project.id) { _, newId in
+            flushPendingNotes()
+            notesProjectId = newId
+            notesDraft = project.notes
+            notesSaveState = ""
+        }
+    }
+
+    private func scheduleAutoSaveNotes(_ newValue: String) {
+        let targetId = notesProjectId ?? project.id
+        let currentStored = store.project(for: targetId)?.notes ?? ""
+        guard newValue != currentStored else { return }
+        notesSaveState = "Đang lưu..."
+        notesDebounceTask?.cancel()
+        notesDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            store.updateProjectNotes(projectId: targetId, notes: newValue)
+            notesSaveState = "Đã lưu"
+        }
+    }
+
+    private func flushPendingNotes() {
+        notesDebounceTask?.cancel()
+        guard let targetId = notesProjectId,
+              let currentStored = store.project(for: targetId)?.notes,
+              notesDraft != currentStored else { return }
+        store.updateProjectNotes(projectId: targetId, notes: notesDraft)
+    }
+
+    private func appendNoteTemplate(_ snippet: String) {
+        if notesDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            notesDraft = snippet
+        } else {
+            notesDraft += "\n\n" + snippet
+        }
+        notesViewMode = 0
+        scheduleAutoSaveNotes(notesDraft)
+    }
+}
+
+private struct CockpitTaskRowView: View {
+    let task: TaskItem
+    let isOverdue: Bool
+    let isJustCompleted: Bool
+    let subtasksCompleted: Int
+    let subtasksTotal: Int
+    let isTimerActive: Bool
+    let onToggleDone: () -> Void
+    let onChangePriority: (PriorityLevel) -> Void
+    let onChangeDueDate: (Date?) -> Void
+    let onToggleTimer: () -> Void
+    let onPushCalendar: () -> Void
+    let onEdit: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.appTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Button(action: onToggleDone) {
+                Image(systemName: task.status == .done ? "checkmark.circle.fill" : (task.status == .inProgress ? "circle.inset.filled" : "circle"))
+                    .font(.system(size: 15))
+                    .foregroundStyle(theme.color(for: task.status))
+            }
+            .buttonStyle(.plain)
+            .help(task.status == .done ? "Bỏ đánh dấu hoàn thành" : "Đánh dấu hoàn thành")
+
+            InlinePriorityMenu(level: task.priority, onSelect: onChangePriority)
+
+            Button(action: onEdit) {
+                HStack(spacing: 6) {
+                    Text(task.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .strikethrough(task.status == .done)
+                        .foregroundStyle(task.status == .done ? .secondary : .primary)
+                        .lineLimit(1)
+
+                    if isJustCompleted {
+                        Text("Vừa xong")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(UIStyle.success)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(UIStyle.success.opacity(0.12), in: Capsule())
+                    }
+
+                    SubtaskProgressPill(completed: subtasksCompleted, total: subtasksTotal)
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Due date stays ALWAYS visible & clickable — never hidden behind hover icons!
+            InlineDueDateButton(
+                dueDate: task.dueDate,
+                isOverdue: isOverdue,
+                showEmptyPlaceholder: isHovered,
+                onChange: onChangeDueDate
+            )
+
+            Button(action: onToggleTimer) {
+                Image(systemName: isTimerActive ? "stop.circle.fill" : "play.circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(isTimerActive ? UIStyle.danger : .secondary)
+            }
+            .buttonStyle(.plain)
+            .opacity((isHovered || isTimerActive) ? 1 : 0.35)
+            .help(isTimerActive ? "Dừng & lưu giờ" : "Bắt đầu bấm giờ")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8.5)
+        .opacity(task.status == .done ? 0.72 : 1.0)
+        .background(
+            isTimerActive
+                ? UIStyle.danger.opacity(0.04)
+                : (isJustCompleted ? UIStyle.success.opacity(0.045) : (isHovered ? UIStyle.hoverFill : Color.clear))
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .contextMenu {
+            Button(task.status == .done ? "Bỏ đánh dấu hoàn thành" : "Đánh dấu hoàn thành", action: onToggleDone)
+            Button(isTimerActive ? "Dừng & lưu giờ" : "Bắt đầu bấm giờ", action: onToggleTimer)
+            Button("Đẩy hạn chót lên lịch", action: onPushCalendar)
+            Divider()
+            Button("Chỉnh sửa chi tiết...", action: onEdit)
+        }
+    }
+}
+
+private struct KanbanTaskCardView: View {
+    let task: TaskItem
+    let isOverdue: Bool
+    let subtasksCompleted: Int
+    let subtasksTotal: Int
+    let isTimerActive: Bool
+    let onEdit: () -> Void
+    let onChangePriority: (PriorityLevel) -> Void
+    let onChangeDueDate: (Date?) -> Void
+    let onToggleTimer: () -> Void
+    let onPushCalendar: () -> Void
+    let onMoveStatus: (TaskStatus) -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.appTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Button(action: onEdit) {
+                    Text(task.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .strikethrough(task.status == .done)
+                        .foregroundStyle(task.status == .done ? .secondary : .primary)
+                        .lineSpacing(2)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+
+                InlinePriorityMenu(level: task.priority, onSelect: onChangePriority)
+            }
+
+            if !task.details.isEmpty {
+                Text(task.details)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            if !task.tagList.isEmpty || subtasksTotal > 0 {
+                HStack(spacing: 4) {
+                    SubtaskProgressPill(completed: subtasksCompleted, total: subtasksTotal)
+                    ForEach(task.tagList.prefix(3), id: \.self) { tag in
+                        TagPill(text: tag, fontSize: 10.5)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                InlineDueDateButton(
+                    dueDate: task.dueDate,
+                    isOverdue: isOverdue,
+                    showEmptyPlaceholder: isHovered,
+                    alignment: .leading,
+                    onChange: onChangeDueDate
+                )
+
+                if task.estimatedHours > 0 || task.actualHours > 0 {
+                    Text(String(format: "%.1f/%.1fh", task.actualHours, task.estimatedHours))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Button(action: onToggleTimer) {
+                        Image(systemName: isTimerActive ? "stop.circle.fill" : "play.circle")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(isTimerActive ? UIStyle.danger : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(isTimerActive ? "Dừng & lưu giờ" : "Bắt đầu bấm giờ")
+
+                    Button(action: onPushCalendar) {
+                        Image(systemName: task.calendarEventId != nil ? "calendar.badge.checkmark" : "calendar.badge.plus")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(task.calendarEventId != nil ? UIStyle.success : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Đẩy hạn chót lên lịch")
+                }
+                .opacity((isHovered || isTimerActive) ? 1 : 0)
+                .allowsHitTesting(isHovered || isTimerActive)
+            }
+        }
+        .padding(11)
+        .background(isTimerActive ? UIStyle.danger.opacity(0.05) : theme.elevatedBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(
+                    isTimerActive ? UIStyle.danger.opacity(0.55) : (isOverdue ? UIStyle.danger.opacity(0.45) : (isHovered ? theme.strongHairline : theme.hairline)),
+                    lineWidth: isTimerActive ? 1.2 : 0.75
+                )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .contextMenu {
+            Button(isTimerActive ? "Dừng & lưu bấm giờ" : "Bắt đầu bấm giờ", action: onToggleTimer)
+            Divider()
+            ForEach(TaskStatus.allCases) { st in
+                Button("Chuyển sang: \(st.displayName)") { onMoveStatus(st) }
+            }
+            Divider()
+            Button("Chỉnh sửa chi tiết...", action: onEdit)
+            Button("Đẩy lên lịch", action: onPushCalendar)
+            Divider()
+            Button("Xóa công việc", role: .destructive, action: onDelete)
+        }
     }
 }

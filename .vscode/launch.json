@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectHub}",
+            "name": "Debug ProjectHub",
+            "target": "ProjectHub",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug ProjectHub"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectHub}",
+            "name": "Release ProjectHub",
+            "target": "ProjectHub",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release ProjectHub"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectHub}",
+            "name": "Debug ProjectHubTestRunner",
+            "target": "ProjectHubTestRunner",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug ProjectHubTestRunner"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectHub}",
+            "name": "Release ProjectHubTestRunner",
+            "target": "ProjectHubTestRunner",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release ProjectHubTestRunner"
+        }
+    ]
+}

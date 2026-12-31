@@ -307,6 +307,63 @@ public final class SQLiteDatabase: @unchecked Sendable {
                 try stepDone(stmt)
             }
         }
+
+        if currentVersion < 2 {
+            try execute("""
+            CREATE TABLE IF NOT EXISTS task_subtasks (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                is_completed INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_subtasks_task_id ON task_subtasks(task_id);
+            """)
+
+            try withStatement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);") { stmt in
+                sqlite3_bind_int(stmt, 1, 2)
+                bindDate(stmt, 2, Date())
+                try stepDone(stmt)
+            }
+        }
+
+        if currentVersion < 3 {
+            try execute("""
+            CREATE TABLE IF NOT EXISTS user_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                profile_json TEXT NOT NULL,
+                avatar_data BLOB,
+                updated_at REAL NOT NULL
+            );
+            """)
+
+            try withStatement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);") { stmt in
+                sqlite3_bind_int(stmt, 1, 3)
+                bindDate(stmt, 2, Date())
+                try stepDone(stmt)
+            }
+        }
+
+        if currentVersion < 4 {
+            let hasLogoCol: Bool = try withStatement("PRAGMA table_info(projects);") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if readString(stmt, 1) == "logo_data" {
+                        return true
+                    }
+                }
+                return false
+            }
+            if !hasLogoCol {
+                try execute("ALTER TABLE projects ADD COLUMN logo_data BLOB;")
+            }
+
+            try withStatement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);") { stmt in
+                sqlite3_bind_int(stmt, 1, 4)
+                bindDate(stmt, 2, Date())
+                try stepDone(stmt)
+            }
+        }
     }
 
     // MARK: - Projects
@@ -314,7 +371,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
     public func fetchProjects() throws -> [Project] {
         let sql = """
         SELECT id, name, code, summary, notes, status, priority, color_hex, icon_name,
-               client_or_owner, start_date, due_date, created_at, updated_at
+               client_or_owner, start_date, due_date, created_at, updated_at, logo_data
         FROM projects
         ORDER BY updated_at DESC;
         """
@@ -332,6 +389,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
                     priority: PriorityLevel(rawValue: readString(stmt, 6)) ?? .medium,
                     colorHex: readString(stmt, 7),
                     iconName: readString(stmt, 8),
+                    logoImageData: readOptionalBlob(stmt, 14),
                     clientOrOwner: readString(stmt, 9),
                     startDate: readOptionalDate(stmt, 10),
                     dueDate: readOptionalDate(stmt, 11),
@@ -348,8 +406,8 @@ public final class SQLiteDatabase: @unchecked Sendable {
         let sql = """
         INSERT INTO projects (
             id, name, code, summary, notes, status, priority, color_hex, icon_name,
-            client_or_owner, start_date, due_date, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            client_or_owner, start_date, due_date, created_at, updated_at, logo_data
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             code = excluded.code,
@@ -362,7 +420,8 @@ public final class SQLiteDatabase: @unchecked Sendable {
             client_or_owner = excluded.client_or_owner,
             start_date = excluded.start_date,
             due_date = excluded.due_date,
-            updated_at = excluded.updated_at;
+            updated_at = excluded.updated_at,
+            logo_data = excluded.logo_data;
         """
         try withStatement(sql) { stmt in
             bindText(stmt, 1, project.id.uuidString)
@@ -379,6 +438,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
             bindDate(stmt, 12, project.dueDate)
             bindDate(stmt, 13, project.createdAt)
             bindDate(stmt, 14, Date())
+            bindBlob(stmt, 15, project.logoImageData)
             try stepDone(stmt)
         }
     }
@@ -387,6 +447,144 @@ public final class SQLiteDatabase: @unchecked Sendable {
         try withStatement("DELETE FROM projects WHERE id = ?;") { stmt in
             bindText(stmt, 1, id.uuidString)
             try stepDone(stmt)
+        }
+    }
+
+    public func updateProjectNotes(id: UUID, notes: String) throws {
+        try withStatement("UPDATE projects SET notes = ?, updated_at = ? WHERE id = ?;") { stmt in
+            bindText(stmt, 1, notes)
+            bindDate(stmt, 2, Date())
+            bindText(stmt, 3, id.uuidString)
+            try stepDone(stmt)
+        }
+    }
+
+    public func duplicateProject(sourceId: UUID, newName: String? = nil) throws -> Project {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let source = try fetchProjects().first(where: { $0.id == sourceId }) else {
+            throw DatabaseError.invalidData("Không tìm thấy dự án gốc để nhân bản")
+        }
+
+        let now = Date()
+        var copy = source
+        copy.id = UUID()
+        copy.name = newName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? newName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "\(source.name) (Bản sao)"
+        copy.code = source.code.isEmpty ? "" : "\(source.code)-COPY"
+        copy.status = .active
+        copy.createdAt = now
+        copy.updatedAt = now
+
+        let srcTasks = try fetchTasks(projectId: sourceId)
+        let srcSubtasksByTask = Dictionary(grouping: try fetchSubtasks(), by: \.taskId)
+        let srcMilestones = try fetchMilestones(projectId: sourceId)
+        let srcShortcuts = try fetchFinderShortcuts(projectId: sourceId)
+        let srcLaunchers = try fetchAppLaunchers(projectId: sourceId)
+        let srcLinks = try fetchCloudLinks(projectId: sourceId)
+
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            try saveProject(copy)
+
+            for t in srcTasks {
+                let newTaskId = UUID()
+                let clonedTask = TaskItem(
+                    id: newTaskId,
+                    projectId: copy.id,
+                    title: t.title,
+                    details: t.details,
+                    status: .todo,
+                    priority: t.priority,
+                    tags: t.tags,
+                    dueDate: t.dueDate,
+                    estimatedHours: t.estimatedHours,
+                    actualHours: 0,
+                    sortOrder: t.sortOrder,
+                    calendarEventId: nil,
+                    createdAt: now,
+                    updatedAt: now
+                )
+                try saveTask(clonedTask)
+
+                for sub in srcSubtasksByTask[t.id] ?? [] {
+                    let clonedSub = TaskSubtask(
+                        id: UUID(),
+                        taskId: newTaskId,
+                        title: sub.title,
+                        isCompleted: false,
+                        sortOrder: sub.sortOrder,
+                        createdAt: now
+                    )
+                    try saveSubtask(clonedSub)
+                }
+            }
+
+            for ms in srcMilestones {
+                try saveMilestone(Milestone(
+                    id: UUID(),
+                    projectId: copy.id,
+                    title: ms.title,
+                    details: ms.details,
+                    dueDate: ms.dueDate,
+                    isCompleted: false,
+                    calendarEventId: nil,
+                    createdAt: now
+                ))
+            }
+
+            for sc in srcShortcuts {
+                try saveFinderShortcut(FinderShortcut(
+                    id: UUID(),
+                    projectId: copy.id,
+                    label: sc.label,
+                    path: sc.path,
+                    bookmarkData: sc.bookmarkData,
+                    kind: sc.kind,
+                    category: sc.category,
+                    openWithAppPath: sc.openWithAppPath,
+                    autoLaunch: sc.autoLaunch,
+                    createdAt: now
+                ))
+            }
+
+            for ln in srcLaunchers {
+                try saveAppLauncher(AppLauncher(
+                    id: UUID(),
+                    projectId: copy.id,
+                    label: ln.label,
+                    appPath: ln.appPath,
+                    targetPath: ln.targetPath,
+                    arguments: ln.arguments,
+                    kind: ln.kind,
+                    autoLaunch: ln.autoLaunch,
+                    sortOrder: ln.sortOrder,
+                    createdAt: now
+                ))
+            }
+
+            for cl in srcLinks {
+                try saveCloudLink(CloudLink(
+                    id: UUID(),
+                    projectId: copy.id,
+                    provider: cl.provider,
+                    title: cl.title,
+                    remoteId: cl.remoteId,
+                    webURL: cl.webURL,
+                    localPath: cl.localPath,
+                    mimeType: cl.mimeType,
+                    notes: cl.notes,
+                    createdAt: now
+                ))
+            }
+
+            try execute("COMMIT;")
+            return copy
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
         }
     }
 
@@ -480,6 +678,60 @@ public final class SQLiteDatabase: @unchecked Sendable {
 
     public func deleteTask(id: UUID) throws {
         try withStatement("DELETE FROM tasks WHERE id = ?;") { stmt in
+            bindText(stmt, 1, id.uuidString)
+            try stepDone(stmt)
+        }
+    }
+
+    // MARK: - Task Subtasks
+
+    public func fetchSubtasks(taskId: UUID? = nil) throws -> [TaskSubtask] {
+        let sql = taskId != nil
+            ? "SELECT id, task_id, title, is_completed, sort_order, created_at FROM task_subtasks WHERE task_id = ? ORDER BY sort_order ASC, created_at ASC;"
+            : "SELECT id, task_id, title, is_completed, sort_order, created_at FROM task_subtasks ORDER BY sort_order ASC, created_at ASC;"
+        return try withStatement(sql) { stmt in
+            if let taskId {
+                bindText(stmt, 1, taskId.uuidString)
+            }
+            var items: [TaskSubtask] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = UUID(uuidString: readString(stmt, 0)),
+                      let tid = UUID(uuidString: readString(stmt, 1)) else { continue }
+                items.append(TaskSubtask(
+                    id: id,
+                    taskId: tid,
+                    title: readString(stmt, 2),
+                    isCompleted: sqlite3_column_int(stmt, 3) != 0,
+                    sortOrder: Int(sqlite3_column_int(stmt, 4)),
+                    createdAt: readDate(stmt, 5)
+                ))
+            }
+            return items
+        }
+    }
+
+    public func saveSubtask(_ subtask: TaskSubtask) throws {
+        let sql = """
+        INSERT INTO task_subtasks (id, task_id, title, is_completed, sort_order, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            is_completed = excluded.is_completed,
+            sort_order = excluded.sort_order;
+        """
+        try withStatement(sql) { stmt in
+            bindText(stmt, 1, subtask.id.uuidString)
+            bindText(stmt, 2, subtask.taskId.uuidString)
+            bindText(stmt, 3, subtask.title)
+            sqlite3_bind_int(stmt, 4, subtask.isCompleted ? 1 : 0)
+            sqlite3_bind_int(stmt, 5, Int32(subtask.sortOrder))
+            bindDate(stmt, 6, subtask.createdAt)
+            try stepDone(stmt)
+        }
+    }
+
+    public func deleteSubtask(id: UUID) throws {
+        try withStatement("DELETE FROM task_subtasks WHERE id = ?;") { stmt in
             bindText(stmt, 1, id.uuidString)
             try stepDone(stmt)
         }
@@ -905,6 +1157,59 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
     }
 
+    // MARK: - User Profile & Personalization
+
+    public func loadUserProfile() throws -> UserProfile {
+        let sql = "SELECT profile_json, avatar_data FROM user_profile WHERE id = 1;"
+        let loaded: UserProfile? = try withStatement(sql) { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            let jsonStr = readString(stmt, 0)
+            let avatarBlob = readOptionalBlob(stmt, 1)
+            guard let data = jsonStr.data(using: .utf8),
+                  var decoded = try? JSONDecoder().decode(UserProfile.self, from: data) else {
+                return nil
+            }
+            if let avatarBlob {
+                decoded.avatarImageData = avatarBlob
+            }
+            return decoded
+        }
+        return loaded ?? UserProfile.systemDefault()
+    }
+
+    public func saveUserProfile(_ profile: UserProfile) throws {
+        var metadataOnly = profile
+        let avatarBlob = profile.avatarImageData
+        metadataOnly.avatarImageData = nil
+        metadataOnly.updatedAt = Date()
+
+        let data = try JSONEncoder().encode(metadataOnly)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw DatabaseError.invalidData("Could not encode UserProfile")
+        }
+
+        let sql = """
+        INSERT INTO user_profile (id, profile_json, avatar_data, updated_at)
+        VALUES (1, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            profile_json = excluded.profile_json,
+            avatar_data = excluded.avatar_data,
+            updated_at = excluded.updated_at;
+        """
+        try withStatement(sql) { stmt in
+            bindText(stmt, 1, str)
+            bindBlob(stmt, 2, avatarBlob)
+            bindDate(stmt, 3, metadataOnly.updatedAt)
+            try stepDone(stmt)
+        }
+    }
+
+    public func hasSavedUserProfile() throws -> Bool {
+        try withStatement("SELECT 1 FROM user_profile WHERE id = 1 LIMIT 1;") { stmt in
+            sqlite3_step(stmt) == SQLITE_ROW
+        }
+    }
+
     // MARK: - Hot Backup & Restore (SQLite Online Backup API)
 
     public func backup(to destinationURL: URL) throws {
@@ -992,33 +1297,158 @@ public final class SQLiteDatabase: @unchecked Sendable {
         try runMigrations()
     }
 
-    // MARK: - Full JSON Snapshot Export
+    // MARK: - Full JSON Snapshot Export & Import
 
     public struct DatabaseSnapshot: Codable, Sendable {
         public let exportedAt: Date
         public let projects: [Project]
         public let tasks: [TaskItem]
+        public let subtasks: [TaskSubtask]?
         public let milestones: [Milestone]
         public let shortcuts: [FinderShortcut]
         public let launchers: [AppLauncher]
         public let cloudLinks: [CloudLink]
         public let calendarEvents: [CalendarEventRecord]
+        public let userProfile: UserProfile?
+
+        public init(
+            exportedAt: Date,
+            projects: [Project],
+            tasks: [TaskItem],
+            subtasks: [TaskSubtask]? = nil,
+            milestones: [Milestone],
+            shortcuts: [FinderShortcut],
+            launchers: [AppLauncher],
+            cloudLinks: [CloudLink],
+            calendarEvents: [CalendarEventRecord],
+            userProfile: UserProfile? = nil
+        ) {
+            self.exportedAt = exportedAt
+            self.projects = projects
+            self.tasks = tasks
+            self.subtasks = subtasks
+            self.milestones = milestones
+            self.shortcuts = shortcuts
+            self.launchers = launchers
+            self.cloudLinks = cloudLinks
+            self.calendarEvents = calendarEvents
+            self.userProfile = userProfile
+        }
     }
 
     public func exportSnapshotJSON() throws -> Data {
+        let savedProfile: UserProfile? = (try? hasSavedUserProfile()) == true ? (try? loadUserProfile()) : nil
         let snapshot = DatabaseSnapshot(
             exportedAt: Date(),
             projects: try fetchProjects(),
             tasks: try fetchTasks(),
+            subtasks: try fetchSubtasks(),
             milestones: try fetchMilestones(),
             shortcuts: try fetchFinderShortcuts(),
             launchers: try fetchAppLaunchers(),
             cloudLinks: try fetchCloudLinks(),
-            calendarEvents: try fetchCalendarEvents()
+            calendarEvents: try fetchCalendarEvents(),
+            userProfile: savedProfile
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(snapshot)
+    }
+
+    @discardableResult
+    public func importSnapshotJSON(_ data: Data, replaceExisting: Bool = true) throws -> (projects: Int, tasks: Int) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let snapshot: DatabaseSnapshot
+        do {
+            snapshot = try decoder.decode(DatabaseSnapshot.self, from: data)
+        } catch {
+            throw DatabaseError.invalidData("Tệp JSON không đúng định dạng snapshot ProjectHub: \(error.localizedDescription)")
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            if replaceExisting {
+                try execute("""
+                DELETE FROM calendar_events;
+                DELETE FROM task_subtasks;
+                DELETE FROM tasks;
+                DELETE FROM milestones;
+                DELETE FROM finder_shortcuts;
+                DELETE FROM app_launchers;
+                DELETE FROM cloud_links;
+                DELETE FROM projects;
+                """)
+            }
+
+            let validProjectIds = Set(snapshot.projects.map(\.id))
+            for p in snapshot.projects { try saveProject(p) }
+
+            let validTasks = snapshot.tasks.filter { validProjectIds.contains($0.projectId) || !replaceExisting }
+            let validTaskIds = Set(validTasks.map(\.id))
+            for t in validTasks { try saveTask(t) }
+
+            for sub in (snapshot.subtasks ?? []) where validTaskIds.contains(sub.taskId) || !replaceExisting {
+                try saveSubtask(sub)
+            }
+            for ms in snapshot.milestones where validProjectIds.contains(ms.projectId) || !replaceExisting {
+                try saveMilestone(ms)
+            }
+            for sc in snapshot.shortcuts where validProjectIds.contains(sc.projectId) || !replaceExisting {
+                try saveFinderShortcut(sc)
+            }
+            for ln in snapshot.launchers where validProjectIds.contains(ln.projectId) || !replaceExisting {
+                try saveAppLauncher(ln)
+            }
+            for cl in snapshot.cloudLinks where validProjectIds.contains(cl.projectId) || !replaceExisting {
+                try saveCloudLink(cl)
+            }
+            for ev in snapshot.calendarEvents {
+                var clean = ev
+                if let pid = ev.projectId, replaceExisting && !validProjectIds.contains(pid) {
+                    clean.projectId = nil
+                }
+                try saveCalendarEvent(clean)
+            }
+
+            if let incomingProfile = snapshot.userProfile,
+               replaceExisting || !((try? hasSavedUserProfile()) ?? false) {
+                try saveUserProfile(incomingProfile)
+            }
+
+            try execute("COMMIT;")
+            return (snapshot.projects.count, validTasks.count)
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    public static func pruneBackups(in directory: URL, prefix: String = "projecthub-", keepLatest: Int = 15) {
+        guard keepLatest > 0 else { return }
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let candidates = items
+            .filter { $0.pathExtension == "sqlite" && $0.lastPathComponent.hasPrefix(prefix) }
+            .sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if d1 != d2 { return d1 > d2 }
+                return lhs.lastPathComponent > rhs.lastPathComponent
+            }
+
+        guard candidates.count > keepLatest else { return }
+        for stale in candidates.dropFirst(keepLatest) {
+            try? fm.removeItem(at: stale)
+        }
     }
 }
