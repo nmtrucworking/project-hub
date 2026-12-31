@@ -1,0 +1,29 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain version
+        run: swift --version
+
+      - name: Run ProjectHubCore unit tests
+        run: swift run ProjectHubTestRunner
+
+      - name: Build release bundle (ProjectHub.app)
+        run: |
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh
+          test -x build/ProjectHub.app/Contents/MacOS/ProjectHub
+          test -f build/ProjectHub.app/Contents/Resources/AppIcon.icns

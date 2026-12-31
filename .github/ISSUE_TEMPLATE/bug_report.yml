@@ -1,0 +1,52 @@
+name: Báo lỗi (Bug Report)
+description: Báo cáo lỗi hoặc hành vi bất thường trong ProjectHub
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Cảm ơn bạn đã báo lỗi giúp **ProjectHub** hoàn thiện hơn! Vui lòng điền thông tin bên dưới.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Mô tả lỗi
+      description: Điều gì đã xảy ra và kết quả bạn mong đợi là gì?
+      placeholder: Ví dụ: Khi bấm Mở bộ công cụ (⌘⇧L), ứng dụng X không khởi chạy kèm thư mục chỉ định...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Các bước tái hiện
+      placeholder: |
+        1. Mở dự án '...'
+        2. Chuyển sang tab '...'
+        3. Bấm vào '...'
+        4. Thấy lỗi xảy ra
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Phiên bản ProjectHub
+      placeholder: Ví dụ: v1.2.0 (Build 2)
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: Phiên bản macOS & Chip
+      placeholder: Ví dụ: macOS 15.2 (Apple M3)
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Ảnh chụp màn hình / Log lỗi (nếu có)
+      description: Kéo-thả ảnh chụp màn hình hoặc dán log liên quan (nhớ ẩn thông tin cá nhân/token).

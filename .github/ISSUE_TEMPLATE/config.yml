@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Chính sách Bảo mật (Security Policy)
+    url: https://github.com/nmtrucworking/project-hub/blob/main/SECURITY.md
+    about: Xem quy trình báo cáo lỗ hổng bảo mật riêng tư
+  - name: Hướng dẫn Đóng góp (Contributing Guide)
+    url: https://github.com/nmtrucworking/project-hub/blob/main/CONTRIBUTING.md
+    about: Kiến trúc mã nguồn, quy trình build và kiểm thử cục bộ

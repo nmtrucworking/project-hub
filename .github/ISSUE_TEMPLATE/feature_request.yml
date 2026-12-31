@@ -1,0 +1,37 @@
+name: Đề xuất tính năng (Feature Request)
+description: Đề xuất ý tưởng, tích hợp hoặc cải tiến giao diện cho ProjectHub
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Bài toán hoặc nhu cầu thực tế
+      description: Quy trình làm việc nào trên macOS của bạn đang gặp vướng mắc?
+      placeholder: Ví dụ: Tôi muốn đồng bộ tự động thêm với GitHub Issues hoặc tạo mẫu báo cáo tùy chỉnh...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Giải pháp đề xuất
+      description: Mô tả cách bạn mong muốn tính năng hoạt động trong ProjectHub.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Khu vực liên quan
+      options:
+        - Command Center & Dự án
+        - Công việc / Kanban / Bấm giờ
+        - Finder Shortlinks & App Launcher
+        - Báo cáo PDF / Swift Charts
+        - Tích hợp Cloud & Lịch (OneDrive / Google / Apple Calendar)
+        - Giao diện, Chủ đề & Cá nhân hóa
+        - Menu Bar Quick Hub & Phím tắt
+        - Khác
+    validations:
+      required: true
